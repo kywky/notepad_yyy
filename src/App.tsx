@@ -678,6 +678,10 @@ function App() {
       const replacement = createDocument({ name: "新建文本-1.txt" });
       setDocuments([replacement]);
       setActiveId(replacement.id);
+      setScreen("home");
+      setSidebarOpen(false);
+      setSearchOpen(false);
+      setMoreOpen(false);
       return true;
     }
     const index = documents.findIndex((item) => item.id === id);
@@ -717,6 +721,10 @@ function App() {
     setDocuments([replacement]);
     setActiveId(replacement.id);
     setTabMenuId("");
+    setScreen("home");
+    setSidebarOpen(false);
+    setSearchOpen(false);
+    setMoreOpen(false);
     showNotice("已关闭全部标签");
   }
 
