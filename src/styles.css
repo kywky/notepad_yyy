@@ -411,6 +411,7 @@ button { color: inherit; }
   background: var(--surface-2);
   scrollbar-width: none;
 }
+.tab-strip.is-empty { display: none; }
 .tab {
   display: inline-flex;
   align-items: center;

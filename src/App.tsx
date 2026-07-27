@@ -89,6 +89,7 @@ type DirectoryEntry = {
 };
 
 function isRecentDocument(document: EditorDocument) {
+  if (document.placeholder) return false;
   return Boolean(
     document.dirty ||
     document.content.length > 0 ||
@@ -96,6 +97,10 @@ function isRecentDocument(document: EditorDocument) {
     document.sourcePath ||
     document.contentUnavailable
   );
+}
+
+function appendRealDocuments(current: EditorDocument[], opened: EditorDocument[]) {
+  return [...current.filter((document) => !document.placeholder), ...opened];
 }
 
 const CodeEditor = lazy(() => import("./components/CodeEditor"));
@@ -258,6 +263,11 @@ function App() {
     [documents]
   );
 
+  const visibleDocuments = useMemo(
+    () => documents.filter((document) => !document.placeholder),
+    [documents]
+  );
+
   const tabMenuDocument = useMemo(
     () => documents.find((document) => document.id === tabMenuId),
     [documents, tabMenuId]
@@ -305,10 +315,10 @@ function App() {
 
   useEffect(() => {
     document.documentElement.dataset.theme = settings.theme;
-    document.title = screen === "home"
+    document.title = screen === "home" || activeDocument.placeholder
       ? APP_NAME
       : `${activeDocument.dirty ? "* " : ""}${activeDocument.name} - ${APP_NAME}`;
-  }, [activeDocument.dirty, activeDocument.name, screen, settings.theme]);
+  }, [activeDocument.dirty, activeDocument.id, activeDocument.name, activeDocument.placeholder, screen, settings.theme]);
 
   useEffect(() => {
     directoryInputRef.current?.setAttribute("webkitdirectory", "");
@@ -472,15 +482,28 @@ function App() {
   function updateDocument(id: string, patch: Partial<EditorDocument>) {
     setDocuments((current) =>
       current.map((document) =>
-        document.id === id ? { ...document, ...patch, updatedAt: Date.now() } : document
+        document.id === id
+          ? {
+              ...document,
+              ...patch,
+              placeholder: document.placeholder &&
+                !patch.dirty &&
+                !patch.nativeUri &&
+                !patch.sourcePath &&
+                !(patch.content && patch.content.length > 0)
+                ? true
+                : false,
+              updatedAt: Date.now()
+            }
+          : document
       )
     );
   }
 
   function newDocument() {
-    const count = documents.filter((document) => document.name.startsWith("新建文本")).length + 1;
+    const count = visibleDocuments.filter((document) => document.name.startsWith("新建文本")).length + 1;
     const document = createDocument({ name: `新建文本-${count}.txt` });
-    setDocuments((current) => [...current, document]);
+    setDocuments((current) => appendRealDocuments(current, [document]));
     setActiveId(document.id);
     setScreen("editor");
     setTimeout(() => editorRef.current?.focus(), 0);
@@ -489,7 +512,7 @@ function App() {
   async function openFiles(files: FileList | File[]) {
     const opened = await readFiles(files);
     if (opened.length === 0) return;
-    setDocuments((current) => [...current, ...opened]);
+    setDocuments((current) => appendRealDocuments(current, opened));
     setActiveId(opened[0].id);
     setScreen("editor");
   }
@@ -544,7 +567,7 @@ function App() {
         nativeUri: entry.uri,
         sourcePath: entry.key
       });
-      setDocuments((current) => [...current, document]);
+      setDocuments((current) => appendRealDocuments(current, [document]));
       setActiveId(document.id);
       setScreen("editor");
       if (window.matchMedia("(max-width: 760px)").matches) setSidebarOpen(false);
@@ -586,7 +609,7 @@ function App() {
       nativeUri: file.uri,
       sourcePath
     });
-    setDocuments((current) => [...current, document]);
+    setDocuments((current) => appendRealDocuments(current, [document]));
     setActiveId(document.id);
     setScreen("editor");
   }
@@ -605,6 +628,7 @@ function App() {
         setOpeningRecentId("");
       }
     }
+    setDocuments((current) => current.filter((item) => !item.placeholder || item.id === document.id));
     setActiveId(document.id);
     setScreen("editor");
     setTimeout(() => editorRef.current?.focus(), 0);
@@ -625,7 +649,7 @@ function App() {
     const remaining = documents.filter((document) => !isRecentDocument(document));
     const next = remaining.length > 0
       ? remaining
-      : [createDocument({ name: "新建文本-1.txt" })];
+      : [createDocument({ name: "新建文本-1.txt", placeholder: true })];
     setDocuments(next);
     setActiveId(next[0].id);
     showNotice("最近打开已清空");
@@ -664,6 +688,7 @@ function App() {
     if (result.saved) {
       updateDocument(activeDocument.id, {
         dirty: false,
+        placeholder: false,
         nativeUri: result.uri ?? activeDocument.nativeUri
       });
       showNotice("文件已保存");
@@ -675,7 +700,7 @@ function App() {
     if (!document) return false;
     if (document.dirty && !window.confirm(`“${document.name}”尚未保存，仍然关闭吗？`)) return false;
     if (documents.length === 1) {
-      const replacement = createDocument({ name: "新建文本-1.txt" });
+      const replacement = createDocument({ name: "新建文本-1.txt", placeholder: true });
       setDocuments([replacement]);
       setActiveId(replacement.id);
       setScreen("home");
@@ -717,7 +742,7 @@ function App() {
       documents.some((document) => document.dirty) &&
       !window.confirm("标签中包含未保存的修改，仍然全部关闭吗？")
     ) return;
-    const replacement = createDocument({ name: "新建文本-1.txt" });
+    const replacement = createDocument({ name: "新建文本-1.txt", placeholder: true });
     setDocuments([replacement]);
     setActiveId(replacement.id);
     setTabMenuId("");
@@ -945,7 +970,9 @@ function App() {
         <div className="title-row">
           <button className="brand brand-button" onClick={() => setScreen("home")} type="button"><Home size={17} /><span>{APP_NAME}</span></button>
           <div className="active-file" title={activeDocument.name}>
-            {activeDocument.dirty ? "* " : ""}{activeDocument.name}
+            {activeDocument.placeholder
+              ? "请选择文件或新建文本"
+              : `${activeDocument.dirty ? "* " : ""}${activeDocument.name}`}
           </div>
           <IconButton
             active={moreOpen}
@@ -1057,8 +1084,8 @@ function App() {
         ) : null}
 
         <section className="editor-workspace">
-          <div className="tab-strip" role="tablist" aria-label="打开的文件">
-            {documents.map((document) => (
+          <div className={`tab-strip${visibleDocuments.length === 0 ? " is-empty" : ""}`} role="tablist" aria-label="打开的文件">
+            {visibleDocuments.map((document) => (
               <button
                 className={`tab${document.id === activeId ? " is-active" : ""}`}
                 key={document.id}
