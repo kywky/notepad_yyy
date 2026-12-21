@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 import android.view.View;
 import androidx.activity.result.ActivityResult;
@@ -18,12 +19,29 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.charset.StandardCharsets;
+import java.nio.charset.CharacterCodingException;
+import java.security.MessageDigest;
 
+/**
+ * File access for the log/text editor.
+ *
+ * Reads are encoding-aware (UTF-8 / UTF-16 / GBK), size-capped and
+ * return a content revision so writes can detect external changes
+ * instead of silently overwriting them. readTextFileTail supports
+ * tail -f style following by returning only appended bytes.
+ */
 @CapacitorPlugin(name = "NotepadFiles")
 public class NotepadFilesPlugin extends Plugin {
 
     private static final int MAX_DIRECTORY_FILES = 500;
+    private static final long MAX_FILE_BYTES = 50L * 1024 * 1024;
+    private static final long MAX_TAIL_BYTES = 8L * 1024 * 1024;
+
+    static final class FileTooLargeException extends Exception {
+        FileTooLargeException() {
+            super("文件超过 50 MiB 安全上限，请先拆分日志。");
+        }
+    }
 
     @PluginMethod
     public void exitApp(PluginCall call) {
@@ -76,18 +94,15 @@ public class NotepadFilesPlugin extends Plugin {
         if (call == null) {
             return;
         }
-
         if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null || result.getData().getData() == null) {
             JSObject ret = new JSObject();
             ret.put("cancelled", true);
             call.resolve(ret);
             return;
         }
-
         Uri uri = result.getData().getData();
         persistUriPermission(result.getData(), uri);
-
-        readUriAsync(call, uri, "Could not read selected file.");
+        readUriAsync(call, uri);
     }
 
     @PluginMethod
@@ -111,14 +126,12 @@ public class NotepadFilesPlugin extends Plugin {
         if (call == null) {
             return;
         }
-
         if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null || result.getData().getData() == null) {
             JSObject ret = new JSObject();
             ret.put("cancelled", true);
             call.resolve(ret);
             return;
         }
-
         Uri uri = result.getData().getData();
         persistUriPermission(result.getData(), uri);
         DocumentFile root = DocumentFile.fromTreeUri(getContext(), uri);
@@ -126,19 +139,20 @@ public class NotepadFilesPlugin extends Plugin {
             call.reject("Could not read selected directory.");
             return;
         }
-
-        try {
-            JSArray files = new JSArray();
-            int[] count = new int[] { 0 };
-            collectDirectoryFiles(root, "", files, count);
-            JSObject ret = new JSObject();
-            ret.put("name", root.getName() == null ? "目录" : root.getName());
-            ret.put("files", files);
-            ret.put("truncated", count[0] >= MAX_DIRECTORY_FILES);
-            call.resolve(ret);
-        } catch (Exception error) {
-            call.reject("Could not list selected directory.", error);
-        }
+        new Thread(() -> {
+            try {
+                JSArray files = new JSArray();
+                int[] count = new int[] { 0 };
+                collectDirectoryFiles(root, "", files, count);
+                JSObject ret = new JSObject();
+                ret.put("name", root.getName() == null ? "目录" : root.getName());
+                ret.put("files", files);
+                ret.put("truncated", count[0] >= MAX_DIRECTORY_FILES);
+                resolveOnUi(call, ret);
+            } catch (Exception error) {
+                rejectOnUi(call, "Could not list selected directory.", null, error);
+            }
+        }, "notepad-directory-reader").start();
     }
 
     @PluginMethod
@@ -148,8 +162,53 @@ public class NotepadFilesPlugin extends Plugin {
             call.reject("File URI is required.");
             return;
         }
+        readUriAsync(call, Uri.parse(uriString));
+    }
 
-        readUriAsync(call, Uri.parse(uriString), "Could not read file.");
+    /**
+     * Incremental tail read for follow mode. Returns only the bytes
+     * appended after {@code offset}; {@code reset=true} means the file
+     * shrank or rotated and the caller should reload it in full.
+     */
+    @PluginMethod
+    public void readTextFileTail(PluginCall call) {
+        String uriString = call.getString("uri");
+        if (uriString == null || uriString.trim().isEmpty()) {
+            call.reject("File URI is required.");
+            return;
+        }
+        // PluginCall.getLong only accepts Long values, but JSON numbers
+        // arriving from JS are Integer when they fit in 32 bits.
+        long offset = call.getData().optLong("offset", 0L);
+        String encoding = call.getString("encoding", "utf-8");
+        Uri uri = Uri.parse(uriString);
+
+        new Thread(() -> {
+            try {
+                long size = querySize(uri);
+                JSObject ret = new JSObject();
+                if (size >= 0 && size < offset) {
+                    ret.put("reset", true);
+                    ret.put("size", size);
+                    ret.put("content", "");
+                    ret.put("offset", size);
+                    resolveOnUi(call, ret);
+                    return;
+                }
+                byte[] appended = readRange(uri, offset, MAX_TAIL_BYTES);
+                int holdBack = TextFileCodec.incompleteTailBytes(appended, encoding);
+                int usable = appended.length - holdBack;
+                byte[] usableBytes = new byte[usable];
+                System.arraycopy(appended, 0, usableBytes, 0, usable);
+                ret.put("reset", false);
+                ret.put("content", TextFileCodec.decodeTail(usableBytes, encoding));
+                ret.put("offset", offset + usable);
+                ret.put("size", size >= 0 ? size : offset + appended.length);
+                resolveOnUi(call, ret);
+            } catch (Exception error) {
+                rejectOnUi(call, "Could not read file tail.", null, error);
+            }
+        }, "notepad-tail-reader").start();
     }
 
     @PluginMethod
@@ -166,7 +225,6 @@ public class NotepadFilesPlugin extends Plugin {
             Intent.FLAG_GRANT_WRITE_URI_PERMISSION |
             Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
         );
-
         try {
             startActivityForResult(call, intent, "handleSaveTextFile");
         } catch (Exception error) {
@@ -179,31 +237,17 @@ public class NotepadFilesPlugin extends Plugin {
         if (call == null) {
             return;
         }
-
         if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null || result.getData().getData() == null) {
             JSObject ret = new JSObject();
             ret.put("cancelled", true);
             call.resolve(ret);
             return;
         }
-
         Uri uri = result.getData().getData();
         persistUriPermission(result.getData(), uri);
         String content = call.getString("content", "");
-
-        try (OutputStream outputStream = getContext().getContentResolver().openOutputStream(uri, "wt")) {
-            if (outputStream == null) {
-                call.reject("Could not write selected file.");
-                return;
-            }
-
-            outputStream.write(content.getBytes(StandardCharsets.UTF_8));
-            JSObject ret = new JSObject();
-            ret.put("uri", uri.toString());
-            call.resolve(ret);
-        } catch (Exception error) {
-            call.reject("Could not write selected file.", error);
-        }
+        String encoding = call.getString("encoding", "utf-8");
+        writeUriAsync(call, uri, content, encoding, null);
     }
 
     @PluginMethod
@@ -213,47 +257,185 @@ public class NotepadFilesPlugin extends Plugin {
             call.reject("File URI is required.");
             return;
         }
-
-        Uri uri = Uri.parse(uriString);
         String content = call.getString("content", "");
+        String encoding = call.getString("encoding", "utf-8");
+        String expectedRevision = call.getString("expectedRevision");
+        writeUriAsync(call, Uri.parse(uriString), content, encoding, expectedRevision);
+    }
 
-        try (OutputStream outputStream = getContext().getContentResolver().openOutputStream(uri, "wt")) {
-            if (outputStream == null) {
-                call.reject("Could not write file.");
-                return;
+    private void writeUriAsync(
+        PluginCall call, Uri uri, String content, String encoding, String expectedRevision
+    ) {
+        new Thread(() -> {
+            try {
+                if (expectedRevision != null && !expectedRevision.isEmpty()) {
+                    String currentRevision = revisionOf(readAllBytes(uri));
+                    if (!expectedRevision.equals(currentRevision)) {
+                        rejectOnUi(
+                            call,
+                            "文件已在其他位置修改。请重新打开并比较内容，或另存为新文件。",
+                            "FILE_CONFLICT",
+                            null
+                        );
+                        return;
+                    }
+                }
+                byte[] bytes;
+                try {
+                    bytes = TextFileCodec.encode(content, encoding);
+                } catch (CharacterCodingException unrepresentable) {
+                    rejectOnUi(
+                        call,
+                        "此编码无法保存全部字符，请选择 UTF-8 另存为。原文件未改动。",
+                        "ENCODING_UNREPRESENTABLE",
+                        null
+                    );
+                    return;
+                }
+                try (OutputStream outputStream = getContext().getContentResolver().openOutputStream(uri, "wt")) {
+                    if (outputStream == null) {
+                        rejectOnUi(call, "保存失败，请保留当前草稿并另存到其他位置。", "WRITE_ERROR", null);
+                        return;
+                    }
+                    outputStream.write(bytes);
+                }
+                JSObject ret = new JSObject();
+                ret.put("uri", uri.toString());
+                ret.put("name", getDisplayName(uri));
+                ret.put("encoding", encoding);
+                ret.put("size", bytes.length);
+                ret.put("revision", revisionOf(bytes));
+                resolveOnUi(call, ret);
+            } catch (Exception error) {
+                rejectOnUi(call, "保存失败，请保留当前草稿并另存到其他位置。", "WRITE_ERROR", error);
             }
+        }, "notepad-file-writer").start();
+    }
 
-            outputStream.write(content.getBytes(StandardCharsets.UTF_8));
-            JSObject ret = new JSObject();
-            ret.put("uri", uri.toString());
-            call.resolve(ret);
-        } catch (Exception error) {
-            call.reject("Could not write file.", error);
+    private void readUriAsync(PluginCall call, Uri uri) {
+        new Thread(() -> {
+            try {
+                resolveOnUi(call, readUri(uri));
+            } catch (Exception error) {
+                rejectOnUi(call, readErrorMessage(error), null, error);
+            }
+        }, "notepad-file-reader").start();
+    }
+
+    private JSObject readUri(Uri uri) throws Exception {
+        byte[] bytes = readAllBytes(uri);
+        TextFileCodec.DecodedText decoded = TextFileCodec.decode(bytes);
+        JSObject ret = new JSObject();
+        ret.put("name", getDisplayName(uri));
+        ret.put("content", decoded.text);
+        ret.put("encoding", decoded.encoding);
+        ret.put("uri", uri.toString());
+        ret.put("size", bytes.length);
+        ret.put("revision", revisionOf(bytes));
+        return ret;
+    }
+
+    private byte[] readAllBytes(Uri uri) throws Exception {
+        try (InputStream inputStream = getContext().getContentResolver().openInputStream(uri)) {
+            if (inputStream == null) {
+                throw new IllegalStateException("Input stream is not available.");
+            }
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            byte[] data = new byte[16384];
+            int read;
+            long total = 0;
+            while ((read = inputStream.read(data, 0, data.length)) != -1) {
+                total += read;
+                if (total > MAX_FILE_BYTES) {
+                    throw new FileTooLargeException();
+                }
+                buffer.write(data, 0, read);
+            }
+            return buffer.toByteArray();
         }
     }
 
-    private String readText(InputStream inputStream) throws Exception {
-        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-        byte[] data = new byte[8192];
-        int read;
-
-        while ((read = inputStream.read(data, 0, data.length)) != -1) {
-            buffer.write(data, 0, read);
+    private byte[] readRange(Uri uri, long offset, long maxBytes) throws Exception {
+        try (InputStream inputStream = getContext().getContentResolver().openInputStream(uri)) {
+            if (inputStream == null) {
+                throw new IllegalStateException("Input stream is not available.");
+            }
+            long remaining = offset;
+            while (remaining > 0) {
+                long skipped = inputStream.skip(remaining);
+                if (skipped <= 0) {
+                    if (inputStream.read() == -1) {
+                        break;
+                    }
+                    skipped = 1;
+                }
+                remaining -= skipped;
+            }
+            ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+            byte[] data = new byte[16384];
+            int read;
+            while (buffer.size() < maxBytes &&
+                   (read = inputStream.read(data, 0, (int) Math.min(data.length, maxBytes - buffer.size()))) != -1) {
+                buffer.write(data, 0, read);
+            }
+            return buffer.toByteArray();
         }
+    }
 
-        return buffer.toString(StandardCharsets.UTF_8.name());
+    private long querySize(Uri uri) {
+        try (ParcelFileDescriptor descriptor =
+                 getContext().getContentResolver().openFileDescriptor(uri, "r")) {
+            if (descriptor != null && descriptor.getStatSize() >= 0) {
+                return descriptor.getStatSize();
+            }
+        } catch (Exception ignored) {
+            // Fall through to the column query below.
+        }
+        try (
+            Cursor cursor = getContext()
+                .getContentResolver()
+                .query(uri, new String[] { OpenableColumns.SIZE }, null, null, null)
+        ) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int index = cursor.getColumnIndex(OpenableColumns.SIZE);
+                if (index >= 0 && !cursor.isNull(index)) {
+                    return cursor.getLong(index);
+                }
+            }
+        } catch (Exception ignored) {
+            // Unknown size; the caller treats -1 as "just read the range".
+        }
+        return -1;
+    }
+
+    private String revisionOf(byte[] bytes) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] hash = digest.digest(bytes);
+        StringBuilder hex = new StringBuilder();
+        for (int i = 0; i < 8; i++) {
+            hex.append(String.format("%02x", hash[i]));
+        }
+        return bytes.length + ":" + hex;
+    }
+
+    private String readErrorMessage(Exception error) {
+        if (error instanceof FileTooLargeException) {
+            return error.getMessage();
+        }
+        if (error instanceof TextFileCodec.BinaryFileException) {
+            return "所选内容似乎是二进制文件，未将其作为文本打开或修改。";
+        }
+        return "无法读取文件，请确认它仍存在且已授予访问权限。";
     }
 
     private void collectDirectoryFiles(DocumentFile directory, String parentPath, JSArray files, int[] count) {
         if (count[0] >= MAX_DIRECTORY_FILES) {
             return;
         }
-
         for (DocumentFile child : directory.listFiles()) {
             if (count[0] >= MAX_DIRECTORY_FILES) {
                 return;
             }
-
             String name = child.getName() == null ? "未命名" : child.getName();
             String path = parentPath.isEmpty() ? name : parentPath + "/" + name;
             if (child.isDirectory()) {
@@ -271,81 +453,55 @@ public class NotepadFilesPlugin extends Plugin {
 
     @Override
     protected void handleOnNewIntent(Intent intent) {
-        JSObject file = readIntentFile(intent);
-        if (file != null) {
-            notifyListeners("openFile", file, true);
-        }
+        new Thread(() -> {
+            JSObject file = readIntentFile(intent);
+            if (file != null) {
+                notifyListeners("openFile", file, true);
+            }
+        }, "notepad-intent-reader").start();
     }
 
     private JSObject readIntentFile(Intent intent) {
         if (intent == null) {
             return null;
         }
-
         String action = intent.getAction();
-        if (Intent.ACTION_VIEW.equals(action) && intent.getData() != null) {
-            try {
-                return readUri(intent.getData());
-            } catch (Exception ignored) {
+        Uri uri = null;
+        if (Intent.ACTION_VIEW.equals(action)) {
+            uri = intent.getData();
+        } else if (Intent.ACTION_SEND.equals(action)) {
+            uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (uri == null) {
+                CharSequence sharedText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+                if (sharedText != null) {
+                    JSObject ret = new JSObject();
+                    ret.put("name", "Shared.txt");
+                    ret.put("content", sharedText.toString());
+                    ret.put("encoding", "utf-8");
+                    ret.put("revision", "");
+                    return ret;
+                }
                 return null;
             }
         }
-
-        if (Intent.ACTION_SEND.equals(action)) {
-            Uri streamUri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-            if (streamUri != null) {
-                try {
-                    return readUri(streamUri);
-                } catch (Exception ignored) {
-                    return null;
-                }
-            }
-
-            CharSequence sharedText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
-            if (sharedText != null) {
-                JSObject ret = new JSObject();
-                ret.put("name", "Shared.txt");
-                ret.put("content", sharedText.toString());
-                return ret;
-            }
+        if (uri == null) {
+            return null;
         }
-
-        return null;
-    }
-
-    private JSObject readUri(Uri uri) throws Exception {
-        try (InputStream inputStream = getContext().getContentResolver().openInputStream(uri)) {
-            if (inputStream == null) {
-                throw new IllegalStateException("Input stream is not available.");
-            }
-
+        try {
+            return readUri(uri);
+        } catch (Exception error) {
             JSObject ret = new JSObject();
-            ret.put("name", getDisplayName(uri));
-            ret.put("content", readText(inputStream));
-            ret.put("uri", uri.toString());
+            ret.put("error", readErrorMessage(error));
             return ret;
         }
-    }
-
-    private void readUriAsync(PluginCall call, Uri uri, String errorMessage) {
-        new Thread(() -> {
-            try {
-                JSObject result = readUri(uri);
-                getActivity().runOnUiThread(() -> call.resolve(result));
-            } catch (Exception error) {
-                getActivity().runOnUiThread(() -> call.reject(errorMessage, error));
-            }
-        }, "notepad-file-reader").start();
     }
 
     private void persistUriPermission(Intent data, Uri uri) {
         int flags = data.getFlags() &
             (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-
         if (flags == 0) {
             return;
         }
-
         try {
             getContext().getContentResolver().takePersistableUriPermission(uri, flags);
         } catch (SecurityException ignored) {}
@@ -369,8 +525,23 @@ public class NotepadFilesPlugin extends Plugin {
         } catch (Exception ignored) {
             // Fall through to the URI fallback below.
         }
-
         String fallback = uri.getLastPathSegment();
         return fallback == null || fallback.trim().isEmpty() ? "Untitled.txt" : fallback;
+    }
+
+    private void resolveOnUi(PluginCall call, JSObject result) {
+        getActivity().runOnUiThread(() -> call.resolve(result));
+    }
+
+    private void rejectOnUi(PluginCall call, String message, String code, Exception error) {
+        getActivity().runOnUiThread(() -> {
+            if (code != null) {
+                call.reject(message, code, error);
+            } else if (error != null) {
+                call.reject(message, error);
+            } else {
+                call.reject(message);
+            }
+        });
     }
 }
