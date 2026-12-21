@@ -1,0 +1,9 @@
+{
+  "appId": "com.kywky.notepadyyy",
+  "appName": "Notepad+",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "https"
+  }
+}

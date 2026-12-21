@@ -1,8 +1,9 @@
 import { defineConfig } from "vite";
-import react from "@vitejs/plugin-react";
 
+// The UI is a single self-contained index.html (no framework, no bundling
+// of application code). Vite is only used to produce dist/ for Capacitor
+// and to serve the page during browser-based development.
 export default defineConfig({
-  plugins: [react()],
   server: {
     host: "0.0.0.0"
   },
