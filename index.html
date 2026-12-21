@@ -242,7 +242,7 @@ function closeTab(id){
   renderAll(); persistSession();
 }
 function persistSession(){
-  LS.set('np-session',tabs.filter(t=>t.uri).map(t=>({uri:t.uri,name:t.name,encoding:t.encoding,source:t.source,profileId:t.profileId,remotePath:t.remotePath,active:t.id===activeId})));
+  LS.set('np-session',tabs.filter(t=>t.uri).map(t=>({uri:t.uri,name:t.name,encoding:t.encoding,source:t.source,profileId:t.profileId,remotePath:t.remotePath,command:t.command,active:t.id===activeId})));
 }
 function pushRecent(t){
   if(!t.uri)return;
@@ -496,25 +496,31 @@ async function save(t,saveAs){
 }
 
 /* ---------- follow tail ---------- */
+let followBusy=false, followErrs=0;
 function stopFollow(){if(followTimer){clearInterval(followTimer);followTimer=null;}}
 function startFollow(){
-  stopFollow();
+  stopFollow(); followErrs=0;
   const v=$('view'); v.scrollTop=v.scrollHeight;
   followTimer=setInterval(async()=>{
     const t=cur();
-    if(!t||!t.uri||t.editing||!isNative())return;
+    /* One poll at a time: an SSH/HTTP round trip can take longer than
+       the 2s interval, and overlapping polls with the same offset
+       would append the same lines twice. */
+    if(followBusy||!t||!t.uri||t.editing||t.source==='exec'||!isNative())return;
+    followBusy=true;
     try{
       let r;
       if(t.source==='http')r=await NF('fetchHttpTail',{url:t.uri,offset:t.size||0,encoding:t.encoding});
       else if(t.source==='ssh'){
-        const p=sshProfile(t.profileId); if(!p)return;
+        const p=sshProfile(t.profileId); if(!p)throw new Error('SSH 配置已不存在');
         r=await NF('sshTail',sshOpts(p,{path:t.remotePath,offset:t.size||0,encoding:t.encoding}));
       }
       else r=await NF('readTextFileTail',{uri:t.uri,offset:t.size||0,encoding:t.encoding});
-      if(!r)return;
+      if(!r||cur()!==t||!follow)return; /* tab switched or follow stopped mid-poll */
+      followErrs=0;
       if(r.reset){ /* file truncated or rotated: reload from scratch */
         const full=await reloadTabData(t);
-        if(full&&full.content!==undefined){
+        if(full&&full.content!==undefined&&cur()===t&&follow){
           t.content=full.content;t.lines=full.content.split('\n');
           t.revision=full.revision;t.size=full.size||0;
           renderView(); v.scrollTop=v.scrollHeight;
@@ -529,7 +535,11 @@ function startFollow(){
         renderView(); v.scrollTop=v.scrollHeight;
       }
       if(r.offset!==undefined)t.size=r.offset;
-    }catch(e){/* file may be rotating; keep polling */}
+    }catch(e){
+      /* A rotating file fails once or twice; a broken connection
+         fails every time, so say so instead of polling silently. */
+      if(++followErrs===3)toast('跟随读取连续失败：'+(e.message||e));
+    }finally{followBusy=false;}
   },2000);
 }
 
@@ -677,7 +687,10 @@ $('view').addEventListener('click',e=>{
 
 /* ---------- remote: HTTP + SSH ---------- */
 function sshProfiles(){return LS.get('np-ssh-profiles',[]);}
-function sshProfile(id){return sshProfiles().find(p=>p.id===id)||null;}
+/* Connections the user chose not to remember still need to work for
+   follow/save during this session; keep them in memory only. */
+const memProfiles={};
+function sshProfile(id){return memProfiles[id]||sshProfiles().find(p=>p.id===id)||null;}
 function sshOpts(p,extra){
   return Object.assign({host:p.host,port:p.port||22,username:p.username,
     passwordEncrypted:p.passwordEncrypted||'',privateKeyEncrypted:p.privateKeyEncrypted||''},extra||{});
@@ -773,11 +786,10 @@ function sshSheet(editProfile){
         profile={id:'ssh'+Date.now(),name:host,host,port,username,passwordEncrypted:'',privateKeyEncrypted:''};
         profiles.push(profile);
       }
-      if(remember){
-        profile.passwordEncrypted=passwordEncrypted;
-        profile.privateKeyEncrypted=privateKeyEncrypted;
-        LS.set('np-ssh-profiles',profiles);
-      }
+      profile.passwordEncrypted=passwordEncrypted;
+      profile.privateKeyEncrypted=privateKeyEncrypted;
+      memProfiles[profile.id]=profile;
+      if(remember)LS.set('np-ssh-profiles',profiles);
       const opts=Object.assign(sshOpts(profile),
         password?{password}:{},privateKey?{privateKey}:{});
       if(mode==='dir'){
@@ -857,6 +869,7 @@ $('b-follow').onclick=()=>{
   const t=cur();
   if(!t){toast('先打开一个文件');return;}
   if(t.editing){save(t,false);return;}
+  if(t.source==='exec'){toast('命令输出不支持跟随，在「更多」里重新读取可刷新');return;}
   follow=!follow;
   setWakeLock(follow);
   if(follow){startFollow();toast(t.uri?'跟随尾部中，文件更新会自动滚动':'跟随尾部中');}
@@ -925,6 +938,11 @@ async function restoreSession(){
           const p=sshProfile(s.profileId); if(!p)continue;
           r=await NF('sshReadFile',sshOpts(p,{path:s.remotePath}));
           if(r){r.source='ssh';r.uri=s.uri;r.profileId=s.profileId;r.remotePath=s.remotePath;}
+        }
+        else if(s.source==='exec'){
+          const p=sshProfile(s.profileId); if(!p||!s.command)continue;
+          r=await NF('sshExec',sshOpts(p,{command:s.command}));
+          if(r){r.source='exec';r.uri=s.uri;r.profileId=s.profileId;r.command=s.command;r.name=s.name;}
         }
         else r=await NF('readTextFile',{uri:s.uri});
         if(r&&r.content!==undefined)addTab(r,false);
