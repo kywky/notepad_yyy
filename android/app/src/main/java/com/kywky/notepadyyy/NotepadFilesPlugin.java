@@ -263,6 +263,143 @@ public class NotepadFilesPlugin extends Plugin {
         writeUriAsync(call, Uri.parse(uriString), content, encoding, expectedRevision);
     }
 
+
+    /* ---------- remote sources: HTTP + SSH ---------- */
+
+    @PluginMethod
+    public void fetchHttpText(PluginCall call) {
+        String url = call.getString("url");
+        if (url == null || url.trim().isEmpty()) {
+            call.reject("URL is required.");
+            return;
+        }
+        new Thread(() -> {
+            try {
+                resolveOnUi(call, RemoteFiles.httpRead(url.trim()));
+            } catch (Exception error) {
+                rejectOnUi(call, error.getMessage() == null ? "无法打开该地址。" : error.getMessage(), null, error);
+            }
+        }, "notepad-http-reader").start();
+    }
+
+    @PluginMethod
+    public void fetchHttpTail(PluginCall call) {
+        String url = call.getString("url");
+        long offset = call.getData().optLong("offset", 0L);
+        String encoding = call.getString("encoding", "utf-8");
+        new Thread(() -> {
+            try {
+                resolveOnUi(call, RemoteFiles.httpTail(url, offset, encoding));
+            } catch (Exception error) {
+                rejectOnUi(call, "跟随读取失败。", null, error);
+            }
+        }, "notepad-http-tail").start();
+    }
+
+    private RemoteFiles.SshConfig sshConfig(PluginCall call) throws Exception {
+        RemoteFiles.SshConfig cfg = new RemoteFiles.SshConfig();
+        cfg.host = call.getString("host");
+        cfg.port = call.getData().optInt("port", 22);
+        cfg.username = call.getString("username");
+        cfg.password = call.getString("password");
+        String encrypted = call.getString("passwordEncrypted");
+        if ((cfg.password == null || cfg.password.isEmpty()) && encrypted != null && !encrypted.isEmpty()) {
+            cfg.password = RemoteFiles.decryptSecret(encrypted);
+        }
+        cfg.privateKey = call.getString("privateKey");
+        String keyEncrypted = call.getString("privateKeyEncrypted");
+        if ((cfg.privateKey == null || cfg.privateKey.isEmpty()) && keyEncrypted != null && !keyEncrypted.isEmpty()) {
+            cfg.privateKey = RemoteFiles.decryptSecret(keyEncrypted);
+        }
+        cfg.passphrase = call.getString("passphrase");
+        if (cfg.host == null || cfg.host.trim().isEmpty() ||
+            cfg.username == null || cfg.username.trim().isEmpty()) {
+            throw new Exception("请填写 SSH 主机和用户名。");
+        }
+        cfg.host = cfg.host.trim();
+        cfg.username = cfg.username.trim();
+        return cfg;
+    }
+
+    private interface SshAction {
+        JSObject run(RemoteFiles.SshConfig cfg) throws Exception;
+    }
+
+    private void sshAsync(PluginCall call, String threadName, SshAction action) {
+        new Thread(() -> {
+            try {
+                resolveOnUi(call, action.run(sshConfig(call)));
+            } catch (Exception error) {
+                String message = error.getMessage() == null ? "SSH 连接失败。" : error.getMessage();
+                if (message.contains("HostKey has been changed") || message.contains("reject HostKey")) {
+                    message = "服务器主机密钥已变更，已拒绝连接。如确认是服务器重装，请在更多菜单清除已保存的主机密钥。";
+                } else if (message.contains("Auth fail")) {
+                    message = "SSH 认证失败，请检查用户名、密码或私钥。";
+                } else if (message.contains("timeout") || message.contains("UnknownHost")) {
+                    message = "无法连接 SSH 服务器，请检查主机、端口和网络。";
+                }
+                rejectOnUi(call, message, null, error);
+            }
+        }, threadName).start();
+    }
+
+    @PluginMethod
+    public void sshReadFile(PluginCall call) {
+        String path = call.getString("path");
+        sshAsync(call, "notepad-ssh-read", cfg -> RemoteFiles.sshReadFile(getContext(), cfg, path));
+    }
+
+    @PluginMethod
+    public void sshTail(PluginCall call) {
+        String path = call.getString("path");
+        long offset = call.getData().optLong("offset", 0L);
+        String encoding = call.getString("encoding", "utf-8");
+        sshAsync(call, "notepad-ssh-tail", cfg -> RemoteFiles.sshTail(getContext(), cfg, path, offset, encoding));
+    }
+
+    @PluginMethod
+    public void sshWriteFile(PluginCall call) {
+        String path = call.getString("path");
+        String content = call.getString("content", "");
+        String encoding = call.getString("encoding", "utf-8");
+        sshAsync(call, "notepad-ssh-write", cfg -> RemoteFiles.sshWriteFile(getContext(), cfg, path, content, encoding));
+    }
+
+    @PluginMethod
+    public void sshListDir(PluginCall call) {
+        String path = call.getString("path", ".");
+        sshAsync(call, "notepad-ssh-list", cfg -> RemoteFiles.sshListDir(getContext(), cfg, path));
+    }
+
+    @PluginMethod
+    public void sshExec(PluginCall call) {
+        String command = call.getString("command");
+        if (command == null || command.trim().isEmpty()) {
+            call.reject("请输入要执行的命令。");
+            return;
+        }
+        sshAsync(call, "notepad-ssh-exec", cfg -> RemoteFiles.sshExec(getContext(), cfg, command.trim()));
+    }
+
+    @PluginMethod
+    public void encryptSecret(PluginCall call) {
+        String plain = call.getString("plain", "");
+        try {
+            JSObject ret = new JSObject();
+            ret.put("encrypted", plain.isEmpty() ? "" : RemoteFiles.encryptSecret(plain));
+            call.resolve(ret);
+        } catch (Exception error) {
+            call.reject("无法加密保存凭据。", error);
+        }
+    }
+
+    @PluginMethod
+    public void clearSshHostKeys(PluginCall call) {
+        getContext().getSharedPreferences("ssh-host-keys", android.content.Context.MODE_PRIVATE)
+            .edit().clear().apply();
+        call.resolve();
+    }
+
     private void writeUriAsync(
         PluginCall call, Uri uri, String content, String encoding, String expectedRevision
     ) {

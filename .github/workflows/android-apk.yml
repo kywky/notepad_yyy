@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VERSION_CODE: ${{ github.run_number }}
-      VERSION_NAME: 0.5.${{ github.run_number }}
+      VERSION_NAME: 0.6.${{ github.run_number }}
 
     steps:
       - name: Checkout

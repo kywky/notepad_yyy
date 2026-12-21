@@ -7,3 +7,7 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+
+# JSch (SSH) uses reflection for crypto providers.
+-keep class com.jcraft.jsch.** { *; }
+-dontwarn com.jcraft.jsch.**
