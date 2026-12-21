@@ -145,6 +145,9 @@ mark{background:var(--sel);color:inherit;border-radius:2px;padding:0 1px}
 .pri-btn{width:100%;border:0;background:var(--acc);color:var(--acc-tx);border-radius:11px;padding:13px;font-size:14.5px;font-weight:600;margin-top:4px}
 .chk{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--mut);padding:4px 2px 10px}
 .row.flash{background:var(--sel)!important}
+.row.ctx{opacity:.55}
+.row.ctx .ln{color:var(--acc)}
+#status .alertct{color:var(--err);font-weight:700}
 #status .errct{color:var(--err)}
 #toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%) translateY(16px);z-index:30;
   background:var(--bar2);color:var(--tx);border:1px solid var(--bd);border-radius:99px;padding:8px 16px;
@@ -160,7 +163,7 @@ mark{background:var(--sel);color:inherit;border-radius:2px;padding:0 1px}
 </div>
 <div id="tabs"></div>
 <div id="search">
-  <div id="qwrap"><span>⌕</span><input id="q" placeholder="查找 / 过滤关键字" autocomplete="off"></div>
+  <div id="qwrap"><span>⌕</span><input id="q" placeholder="过滤：关键字 -排除词，点行号看上下文" autocomplete="off"></div>
   <span id="qcount"></span>
   <span id="chips"></span><button class="chip" id="err-prev">↑ 错误</button><button class="chip" id="err-next">↓ 错误</button>
 </div>
@@ -204,7 +207,8 @@ const LS={get(k,d){try{const v=localStorage.getItem(k);return v?JSON.parse(v):d}
 let tabs=[];           // {id,name,content,lines,encoding,uri,revision,dirty,editing}
 let activeId=null;
 let query='', level='ALL', wrap=false, follow=false, followTimer=null, tailLimit=0, wakeLock=null;
-let settings=LS.get('np-settings',{fs:12.5,light:false});
+let regexMode=false, contextLines=new Set(), alertCount=0, lastAlertAt=0;
+let settings=LS.get('np-settings',{fs:12.5,light:false,alertOn:true,alertKeyword:''});
 let seq=0;
 
 function toast(msg){const t=$('toast');t.textContent=msg;t.classList.add('show');
@@ -270,16 +274,52 @@ function renderTabs(){
   $('newtab').onclick=()=>newFile();
   const on=el.querySelector('.tab.on'); if(on)on.scrollIntoView({inline:'nearest',block:'nearest'});
 }
+/* Query syntax: space-separated terms are ANDed, -term excludes,
+   "quoted phrase" matches literally. In regex mode the whole query
+   is one regular expression. */
+function parseQuery(){
+  const q=query.trim();
+  if(regexMode){
+    if(!q)return{regex:null,error:false};
+    try{return{regex:new RegExp(q,'i'),error:false};}
+    catch(e){return{regex:null,error:true};}
+  }
+  const include=[],exclude=[];
+  const re=/-?"([^"]+)"|-?(\S+)/g; let m;
+  while((m=re.exec(q))){
+    const term=(m[1]||m[2]||'').toLowerCase();
+    if(!term)continue;
+    if(m[0].startsWith('-'))exclude.push(term); else include.push(term);
+  }
+  return{include,exclude,error:false};
+}
+let parsedQuery={include:[],exclude:[]};
 function filteredRows(t){
-  const q=query.trim().toLowerCase(); const rows=[];
+  parsedQuery=parseQuery();
+  const rows=[];
   const from=tailLimit>0?Math.max(0,t.lines.length-tailLimit):0;
   const lvRe=level==='ALL'?null:new RegExp('\\b'+(level==='WARN'?'WARN(?:ING)?':level)+'\\b');
+  const matched=new Set();
   for(let i=from;i<t.lines.length;i++){
     const line=t.lines[i];
     if(lvRe&&!lvRe.test(line))continue;
-    if(q&&!line.toLowerCase().includes(q))continue;
-    rows.push(i);
+    if(parsedQuery.error)continue;
+    if(parsedQuery.regex){
+      if(!parsedQuery.regex.test(line))continue;
+    }else{
+      const lower=line.toLowerCase();
+      if(parsedQuery.include.some(term=>!lower.includes(term)))continue;
+      if(parsedQuery.exclude.some(term=>lower.includes(term)))continue;
+    }
+    matched.add(i);
   }
+  /* Context expansion: rows around an expanded match join the list
+     flagged as context so they render dimmed. */
+  const all=new Set(matched);
+  for(const center of contextLines){
+    for(let i=Math.max(0,center-5);i<=Math.min(t.lines.length-1,center+5);i++)all.add(i);
+  }
+  for(const i of [...all].sort((a,b)=>a-b))rows.push({i,ctx:!matched.has(i)});
   return rows;
 }
 const LV_RE=/\b(FATAL|ERROR|WARN|WARNING|INFO|DEBUG|TRACE)\b/;
@@ -303,15 +343,29 @@ function decorate(s){
     .replace(/\b(\d+(?:\.\d+)?(?:ms|s|MB|KB|%|rows)?)\b/g,'<span class="num">$1</span>');
 }
 function highlight(s){
-  const q=query.trim();
-  if(!q)return decorate(s);
-  /* Split on the raw text first so a query like "span" or "&" can
-     never match inside generated tags or HTML entities. */
-  const lower=s.toLowerCase(), ql=q.toLowerCase();
-  let out='', pos=0, idx;
-  while((idx=lower.indexOf(ql,pos))>=0){
-    out+=decorate(s.slice(pos,idx))+'<mark>'+esc(s.slice(idx,idx+q.length))+'</mark>';
-    pos=idx+q.length;
+  const terms=regexMode?null:(parsedQuery.include||[]);
+  if(regexMode&&parsedQuery.regex){
+    const re=new RegExp(parsedQuery.regex.source,'gi');
+    let out='',pos=0,m;
+    while((m=re.exec(s))){
+      if(!m[0]){re.lastIndex++;continue;}
+      out+=decorate(s.slice(pos,m.index))+'<mark>'+esc(m[0])+'</mark>';
+      pos=m.index+m[0].length;
+    }
+    return out+decorate(s.slice(pos));
+  }
+  if(!terms||!terms.length)return decorate(s);
+  const lower=s.toLowerCase();
+  let out='',pos=0;
+  while(pos<s.length){
+    let best=-1,bestTerm='';
+    for(const term of terms){
+      const idx=lower.indexOf(term,pos);
+      if(idx>=0&&(best<0||idx<best)){best=idx;bestTerm=term;}
+    }
+    if(best<0)break;
+    out+=decorate(s.slice(pos,best))+'<mark>'+esc(s.slice(best,best+bestTerm.length))+'</mark>';
+    pos=best+bestTerm.length;
   }
   return out+decorate(s.slice(pos));
 }
@@ -324,14 +378,14 @@ function renderView(){
   if(!t){sp.innerHTML='';renderStatus();renderRecent();return;}
   if(t.editing){renderStatus();return;}
   curRows=filteredRows(t);
-  $('qcount').textContent=(query||level!=='ALL')?curRows.length+' 行':'';
+  $('qcount').textContent=parsedQuery.error?'正则有误':(query||level!=='ALL')?curRows.filter(r=>!r.ctx).length+' 行':'';
   view.classList.toggle('wrap',wrap);
   if(wrap){
     sp.style.height='auto';
     /* Whole-table rendering is the wrap-mode bottleneck; cap it and
        say so instead of freezing on a huge log. */
     const capped=curRows.slice(0,3000);
-    sp.innerHTML=(capped.map(i=>rowHtml(t,i,0)).join('')||emptyRow())+
+    sp.innerHTML=(capped.map(r=>rowHtml(t,r.i,0,r.ctx)).join('')||emptyRow())+
       (curRows.length>3000?'<div class="row" style="position:static"><div class="ln"></div>'+
         '<div class="lc" style="color:var(--warn)">换行模式只显示前 3000 行，关掉换行可看全部</div></div>':'');
   }else{
@@ -341,11 +395,11 @@ function renderView(){
   renderStatus();
 }
 function emptyRow(){return '<div class="row" style="position:static"><div class="ln"></div><div class="lc" style="color:var(--mut)">没有匹配的行</div></div>';}
-function rowHtml(t,i,top){
+function rowHtml(t,i,top,ctx){
   const raw=t.lines[i];
   const isErr=/\b(ERROR|FATAL)\b/.test(raw);
   const style=wrap?'':'top:'+top+'px;height:'+lineH()+'px';
-  return '<div class="row'+(isErr?' e':'')+'" data-line="'+i+'" style="'+style+'"><div class="ln">'+(i+1)+'</div>'+
+  return '<div class="row'+(isErr?' e':'')+(ctx?' ctx':'')+'" data-line="'+i+'" style="'+style+'"><div class="ln">'+(i+1)+'</div>'+
     '<div class="lc">'+renderLine(raw)+'</div></div>';
 }
 function renderWindow(){
@@ -355,7 +409,7 @@ function renderWindow(){
   const count=Math.ceil(view.clientHeight/lh)+16;
   const end=Math.min(curRows.length,start+count);
   let html='';
-  for(let r=start;r<end;r++)html+=rowHtml(t,curRows[r],r*lh);
+  for(let r=start;r<end;r++)html+=rowHtml(t,curRows[r].i,r*lh,curRows[r].ctx);
   $('spacer').innerHTML=html||emptyRow();
 }
 let scrollRaf=false;
@@ -371,7 +425,7 @@ function renderStatus(){
   const bytes=t.size||t.content.length;
   $('status').innerHTML='<span>'+esc(t.name)+'</span>'+
     '<span>'+t.lines.length+' 行</span><span>'+fmtSize(bytes)+'</span>'+errCountHtml(t)+sourceHtml(t)+
-    (t.dirty?'<span class="dirty">● 未保存</span>':'')+
+    (t.dirty?'<span class="dirty">● 未保存</span>':'')+(alertCount?'<span class="alertct">⚠ '+alertCount+'</span>':'')+
     '<span class="sp"></span><span id="lncol"></span>'+
     '<span>'+esc(t.encoding.toUpperCase())+'</span><span>'+(wrap?'换行':'不换行')+'</span>';
 }
@@ -386,8 +440,13 @@ function renderBottom(){
 }
 function renderChips(){
   $('chips').innerHTML=['ALL','ERROR','WARN','INFO','DEBUG'].map(c=>
-    '<button class="chip'+(level===c?' on':'')+'" data-lv="'+c+'">'+(c==='ALL'?'全部':c)+'</button>').join(' ');
-  $('chips').querySelectorAll('.chip').forEach(b=>b.onclick=()=>{level=b.dataset.lv;renderChips();renderView();});
+    '<button class="chip'+(level===c?' on':'')+'" data-lv="'+c+'">'+(c==='ALL'?'全部':c)+'</button>').join(' ')+
+    ' <button class="chip'+(regexMode?' on':'')+'" id="chip-regex">正则</button>';
+  $('chips').querySelectorAll('[data-lv]').forEach(b=>b.onclick=()=>{
+    level=b.dataset.lv;contextLines.clear();renderChips();renderView();});
+  $('chip-regex').onclick=()=>{
+    regexMode=!regexMode;contextLines.clear();renderChips();renderView();
+    toast(regexMode?'正则模式：如 timeout|refused|502':'普通模式：关键字 -排除词');};
 }
 function renderRecent(){
   const r=LS.get('np-recent',[]);
@@ -520,7 +579,7 @@ async function save(t,saveAs){
 let followBusy=false, followErrs=0;
 function stopFollow(){if(followTimer){clearInterval(followTimer);followTimer=null;}}
 function startFollow(){
-  stopFollow(); followErrs=0;
+  stopFollow(); followErrs=0; alertCount=0;
   const v=$('view'); v.scrollTop=v.scrollHeight;
   followTimer=setInterval(async()=>{
     const t=cur();
@@ -559,6 +618,7 @@ function startFollow(){
           t.content=t.lines.join('\n');
           t.truncatedHead=true;
         }
+        checkAlert(r.content);
         renderView(); v.scrollTop=v.scrollHeight;
       }
       if(r.offset!==undefined)t.size=r.offset;
@@ -568,6 +628,22 @@ function startFollow(){
       if(++followErrs===3)toast('跟随读取连续失败：'+(e.message||e));
     }finally{followBusy=false;}
   },2000);
+}
+
+function checkAlert(newText){
+  if(!settings.alertOn||!newText)return;
+  const kw=(settings.alertKeyword||'').trim();
+  const hit=kw?newText.toLowerCase().includes(kw.toLowerCase())
+             :/\b(ERROR|FATAL)\b/.test(newText);
+  if(!hit)return;
+  alertCount++;
+  const now=Date.now();
+  if(now-lastAlertAt>10000){
+    lastAlertAt=now;
+    if(navigator.vibrate)navigator.vibrate([200,100,200]);
+    toast('⚠ 跟随中出现 '+(kw||'ERROR'));
+  }
+  renderStatus();
 }
 
 /* ---------- sheet / menu ---------- */
@@ -592,6 +668,7 @@ function moreMenu(){
        '<button class="sitem" data-a="close">关闭当前标签</button>':'')+
     '<button class="sitem" data-a="theme">切换明暗主题</button>'+
     '<button class="sitem" data-a="full">全屏专注模式</button>'+
+    '<button class="sitem" data-a="alert">跟随告警<small>'+(settings.alertOn?(settings.alertKeyword||'ERROR'):'关')+'</small></button>'+
     '<button class="sitem" data-a="clearkeys">清除 SSH 主机密钥记录</button>');
   $('sheet-body').querySelectorAll('[data-a]').forEach(b=>b.onclick=async()=>{
     const a=b.dataset.a; closeSheet();
@@ -615,6 +692,17 @@ function moreMenu(){
     else if(a==='tail')toggleTailLimit();
     else if(a==='copyall')copyAll();
     else if(a==='share')shareAll();
+    else if(a==='alert'){
+      const input=prompt('跟随中出现什么关键字时振动提醒？\n留空 = ERROR/FATAL，填「关」关闭告警',
+        settings.alertOn?(settings.alertKeyword||''):'关');
+      if(input!==null){
+        const v=input.trim();
+        if(v==='关'){settings.alertOn=false;}
+        else{settings.alertOn=true;settings.alertKeyword=v;}
+        applySettings();
+        toast(settings.alertOn?'告警已开：'+(settings.alertKeyword||'ERROR/FATAL'):'告警已关');
+      }
+    }
     else if(a==='clearkeys'){try{await NF('clearSshHostKeys');toast('已清除保存的主机密钥');}catch(e){}}
   });
 }
@@ -639,7 +727,7 @@ function jumpError(dir){
   const v=$('view'), lh=lineH();
   const curRow=wrap?0:Math.floor(v.scrollTop/lh);
   const errRows=[];
-  curRows.forEach((lineIdx,row)=>{if(/\b(ERROR|FATAL)\b/.test(t.lines[lineIdx]))errRows.push(row);});
+  curRows.forEach((r,row)=>{if(/\b(ERROR|FATAL)\b/.test(t.lines[r.i]))errRows.push(row);});
   if(!errRows.length){toast('没有 ERROR 行');return;}
   let target=null;
   if(dir>0)target=errRows.find(r=>r>curRow+1);
@@ -658,7 +746,7 @@ function scrollToRow(row){
   }else{
     v.scrollTop=Math.max(0,row*lineH()-v.clientHeight/3);
     renderWindow();
-    const el=v.querySelector('[data-line="'+curRows[row]+'"]');
+    const el=v.querySelector('[data-line="'+curRows[row].i+'"]');
     if(el)flashRow(el);
   }
 }
@@ -709,6 +797,11 @@ let lastTap={time:0,line:-1};
 $('view').addEventListener('click',e=>{
   const rowEl=e.target.closest('.row'); if(!rowEl||rowEl.dataset.line===undefined)return;
   const line=+rowEl.dataset.line, now=Date.now();
+  if(e.target.classList.contains('ln')){
+    if(contextLines.has(line))contextLines.delete(line);
+    else{contextLines.add(line);toast('已展开第 '+(line+1)+' 行上下 5 行上下文');}
+    renderView(); return;
+  }
   if(now-lastTap.time<380&&lastTap.line===line){
     const t=cur(); if(t)copyText(t.lines[line],'整行已复制');
     lastTap={time:0,line:-1};
@@ -717,6 +810,17 @@ $('view').addEventListener('click',e=>{
 
 /* ---------- remote: HTTP + SSH ---------- */
 function sshProfiles(){return LS.get('np-ssh-profiles',[]);}
+function quickCommands(){
+  const saved=LS.get('np-commands',null);
+  if(saved)return saved;
+  return [
+    {name:'journalctl 最近500行',command:'journalctl -n 500 --no-pager'},
+    {name:'docker 容器列表',command:'docker ps'},
+    {name:'磁盘占用',command:'df -h'},
+    {name:'内存',command:'free -h'},
+    {name:'监听端口',command:'ss -tlnp'},
+  ];
+}
 /* Connections the user chose not to remember still need to work for
    follow/save during this session; keep them in memory only. */
 const memProfiles={};
@@ -796,6 +900,7 @@ function sshSheet(editProfile){
       '<button data-m="file" class="on">读文件</button><button data-m="dir">浏览目录</button><button data-m="exec">执行命令</button></div>'+
     '<div class="fitem"><label id="f-target-label">远程文件路径</label>'+
     '<input id="f-target" placeholder="/var/log/app.log" autocapitalize="off" autocomplete="off"></div>'+
+    '<div id="f-cmds"></div>'+
     '<button class="pri-btn" id="f-ssh-go">连接并打开</button>');
   let mode='file';
   const labels={file:'远程文件路径',dir:'远程目录（留空为家目录）',exec:'命令（如 journalctl -u myapp -n 500 --no-pager）'};
@@ -806,6 +911,34 @@ function sshSheet(editProfile){
     $('f-target-label').textContent=labels[mode];
     $('f-target').placeholder=placeholders[mode];
   });
+  const renderCmds=()=>{
+    const cmds=quickCommands();
+    $('f-cmds').innerHTML='<div class="fitem"><label>快捷命令（点一下填入，执行模式）</label>'+
+      cmds.map((c,i)=>'<button class="sitem" data-cmd="'+i+'"><span>'+esc(c.name)+
+        '<span class="path">'+esc(c.command)+'</span></span>'+
+        '<small data-cmd-del="'+i+'" style="color:var(--err);padding:6px">删除</small></button>').join('')+
+      '<button class="sitem" id="f-cmd-save"><span>＋ 把当前输入存为快捷命令</span></button></div>';
+    $('f-cmds').querySelectorAll('[data-cmd]').forEach(b=>b.onclick=e=>{
+      if(e.target.dataset.cmdDel!==undefined){
+        const list=quickCommands(); list.splice(+e.target.dataset.cmdDel,1);
+        LS.set('np-commands',list); renderCmds(); return;
+      }
+      const c=quickCommands()[+b.dataset.cmd];
+      $('f-target').value=c.command;
+      $('f-mode').querySelector('[data-m="exec"]').click();
+    });
+    $('f-cmd-save').onclick=()=>{
+      const command=$('f-target').value.trim();
+      if(!command){toast('先在上面输入命令');return;}
+      const name=prompt('给这个命令起个名字',command.split(' ').slice(0,2).join(' '));
+      if(!name)return;
+      const list=quickCommands();
+      list.unshift({name:name.trim(),command});
+      LS.set('np-commands',list.slice(0,20));
+      renderCmds(); toast('已保存快捷命令');
+    };
+  };
+  renderCmds();
   $('sheet-body').querySelectorAll('[data-p]').forEach(b=>b.onclick=e=>{
     if(e.target.dataset.del!==undefined){
       const gone=profiles.splice(+e.target.dataset.del,1)[0];
@@ -942,11 +1075,11 @@ $('fsd').onclick=()=>{settings.fs=Math.max(10,settings.fs-0.5);applySettings();r
 $('b-search').onclick=()=>{
   const s=$('search'); s.classList.toggle('open'); renderBottom();
   if(s.classList.contains('open'))setTimeout(()=>$('q').focus(),60);
-  else{query='';$('q').value='';level='ALL';renderChips();renderView();}
+  else{query='';$('q').value='';level='ALL';regexMode=false;contextLines.clear();renderChips();renderView();}
 };
 let qTimer=null;
 $('q').addEventListener('input',e=>{query=e.target.value;
-  clearTimeout(qTimer); qTimer=setTimeout(renderView,120);});
+  clearTimeout(qTimer); qTimer=setTimeout(()=>{contextLines.clear();renderView();},120);});
 $('b-wrap').onclick=()=>{wrap=!wrap;const t=cur();if(t)t.scroll=0;$('view').scrollTop=0;
   $('editor').classList.toggle('wrap',wrap);renderView();renderBottom();};
 $('b-follow').onclick=()=>{
