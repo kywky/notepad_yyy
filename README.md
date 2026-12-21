@@ -1,27 +1,24 @@
 # Notepad+
 
-一个面向安卓手机的轻量日志与文本编辑器，目标是提供类似 Notepad++ 的核心体验，但不加入复杂功能。
+一个面向安卓手机的轻量日志查看与文本编辑工具，界面参考 Sublime Text：
+打开就是文件，没有首页和侧边栏，剩下全是日志本身。
 
-当前保留的核心能力：
+核心能力：
 
-- 打开任意文件名、任意后缀或无后缀的文本/日志文件
-- 多标签查看和编辑
-- 新建、保存、另存为、原文件覆盖保存
-- 撤销、重做和自动换行
-- 查找、替换、全部替换和所有匹配结果高亮
-- 普通文本保持纯文本显示，代码文件按文件名自动识别语法高亮
-- 可隐藏目录侧边栏，支持选择目录后按需打开其中的文件
-- 行号、光标位置、行数和字符数显示
-- 明暗主题和字体大小调整
+- 打开任意文件名、任意后缀或无后缀的文本/日志文件，也可打开目录挑选文件
+- 多标签查看，打开应用自动恢复上次的标签
+- 日志级别上色（ERROR / WARN / INFO / DEBUG），错误行整行淡红底
+- 查找即过滤：关键字过滤 + 级别筛选 + 匹配高亮
+- 跟随尾部（tail -f）：原生层增量读取，只读文件新增部分
+- 查看与编辑分离，编辑模式带行号与光标位置
+- 编码检测：UTF-8 / UTF-16 / GBK；保存时按原编码写回，无法表示的字符会报错而不是静默替换
+- 保存冲突检测：原文件被其他程序改过时拒绝覆盖
+- 50 MiB 大小上限与二进制文件拦截，避免误开大文件或二进制文件
 - Android“打开方式”和“分享”进入应用
+- 完全离线，无 INTERNET 权限
 
-当前项目状态、架构、打包流程、卓易通注意事项和后续计划见：
-
-[项目交接文档](docs/PROJECT_HANDOFF.md)
-
-应用的完整操作方法见：
-
-[简明使用说明](docs/USER_GUIDE.md)
+前端是单个自包含的 `index.html`（约 29 KB，无框架、无运行时依赖），
+原生层是 Capacitor + 自写文件插件。整个 APK 约 3 MB。
 
 ## 本地开发
 
@@ -30,62 +27,32 @@ npm install
 npm run dev
 ```
 
-开发地址：
+开发地址：`http://localhost:5173/`（浏览器里是演示模式，文件操作走示例数据）
 
-```txt
-http://localhost:5173/
-```
-
-## 前端构建
+## 构建
 
 ```sh
-npm run build
-```
-
-输出目录：
-
-```txt
-dist/
-```
-
-## 预览构建
-
-```sh
-npm run preview -- --port 4173
-```
-
-预览地址：
-
-```txt
-http://localhost:4173/
-```
-
-## Android APK
-
-项目使用 Capacitor Android。文件选择器不按后缀过滤，未知后缀和无后缀日志也可以选择打开；目录选择最多列出前 500 个文件，点击后才读取内容。
-
-同步网页资源到 Android：
-
-```sh
-npm run android:sync
-```
-
-安装 Java 和 Android SDK 后可本地打包：
-
-```sh
-npm run android:apk
+npm run build          # 输出 dist/
+npm run android:sync   # 构建并同步到 Android 工程
+npm run android:apk    # debug APK
+npm run android:release # release APK（R8 收缩，未签名）
 ```
 
 APK 输出位置：
 
 ```txt
 android/app/build/outputs/apk/debug/app-debug.apk
+android/app/build/outputs/apk/release/app-release-unsigned.apk
 ```
 
-当前 Termux 未配置 Java 和 Android SDK，通常通过 GitHub Actions 自动构建 APK。
+GitHub Actions 会在推送到 main 时自动构建兼容测试 APK 并发布到 Releases，
+同时验证 release 构建（R8 + 资源收缩）能通过。
 
 最新测试 APK：
 
 ```txt
 https://github.com/kywky/notepad_yyy/releases/latest/download/app-debug.apk
 ```
+
+项目状态、架构和后续计划见 [项目交接文档](docs/PROJECT_HANDOFF.md)，
+操作方法见 [简明使用说明](docs/USER_GUIDE.md)。

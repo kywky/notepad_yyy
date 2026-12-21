@@ -1,6 +1,6 @@
 # Notepad+ 项目交接文档
 
-更新时间：2026-07-17
+更新时间：2026-12-21
 
 ## 项目目标
 
@@ -38,12 +38,13 @@ com.kywky.notepadyyy
 
 技术栈：
 
-- React 19
-- TypeScript
-- Vite
-- CodeMirror 6
+- 单文件前端 `index.html`（原生 JS/CSS，无框架，约 29 KB）
+- Vite（仅用于产出 dist/ 和开发服务器）
 - Capacitor 8
-- Lucide 图标
+- 自写原生文件插件（Java）
+
+界面参考 Sublime Text：无首页、无侧边栏，标签页 + 日志级别上色 +
+查找过滤 + 跟随尾部，查看与编辑分离。
 
 Android 配置：
 
@@ -121,40 +122,23 @@ Android 配置：
 ## 关键文件
 
 ```txt
-src/App.tsx
+index.html
 ```
 
-主界面、标签、文件操作、查找替换、快捷键、主题和移动端行为。
-
-```txt
-src/components/CodeEditor.tsx
-```
-
-精简后的 CodeMirror 配置和查找结果装饰高亮。
-
-```txt
-src/lib/session.ts
-```
-
-文档和设置模型、会话持久化、Android 文件 URI。
-
-```txt
-src/lib/search.ts
-```
-
-查找和替换纯函数。
-
-```txt
-src/lib/nativeFiles.ts
-```
-
-前端与 Android 原生文件插件之间的桥接。
+全部前端：界面、标签、日志渲染、查找过滤、跟随尾部、编辑模式。
+通过 `window.Capacitor.nativePromise` 直接调用原生插件，无框架依赖。
 
 ```txt
 android/app/src/main/java/com/kywky/notepadyyy/NotepadFilesPlugin.java
 ```
 
-Android 文件选择、读取、保存、直接写回和分享接收。
+Android 文件选择、编码感知读写、保存冲突检测、增量尾部读取、分享接收。
+
+```txt
+android/app/src/main/java/com/kywky/notepadyyy/TextFileCodec.java
+```
+
+UTF-8 / UTF-16 / GBK 编码检测与严格转码、二进制文件拦截。
 
 ## 文档数据模型
 
@@ -232,13 +216,12 @@ https://github.com/kywky/notepad_yyy/releases/latest/download/app-debug.apk
 
 ## 已知限制
 
-- 所有文件都按 UTF-8 文本读取，二进制文件可能显示乱码。
-- 暂未检测 GBK、UTF-16 等编码。
-- 暂未对超大日志文件做内存保护。
-- 文件内容一次性读入内存，不适合数百 MB 的日志。
+- 文件内容一次性读入内存，上限 50 MiB，不适合数百 MB 的日志。
+- 自动换行模式整表渲染，超大文件开换行会慢；不换行模式为虚拟滚动。
+- 查找为关键字过滤，没有正则表达式和替换（编辑模式可用系统输入法辅助）。
 - 尚无自动化 UI 测试。
-- 查找只保留普通文本和区分大小写，没有正则表达式。
-- 测试签名依赖 GitHub Actions cache，不适合作为长期正式签名。
+- 测试签名依赖 GitHub Actions cache，不适合作为长期正式签名；
+  release 构建已开启 R8 与资源收缩，但尚未配置永久 release 签名。
 
 ## 推荐下一步
 
