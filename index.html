@@ -219,7 +219,8 @@ function addTab(f,activate=true){
   if(f.uri){const ex=tabs.find(t=>t.uri===f.uri);if(ex){if(activate)activateTab(ex.id);return ex;}}
   const t={id:++seq,name:f.name||'未命名.txt',content:f.content||'',encoding:(f.encoding||'utf-8').toLowerCase(),
     uri:f.uri||null,revision:f.revision||null,size:f.size||0,dirty:!!f.dirty,editing:!!f.editing,scroll:0,
-    source:f.source||'local',profileId:f.profileId||null,remotePath:f.remotePath||null,command:f.command||null};
+    source:f.source||'local',profileId:f.profileId||null,remotePath:f.remotePath||null,command:f.command||null,
+    truncatedHead:!!f.truncatedHead,authEncrypted:f.authEncrypted||''};
   t.lines=t.content.split('\n');
   tabs.push(t);
   if(activate)activateTab(t.id); else renderTabs();
@@ -227,7 +228,7 @@ function addTab(f,activate=true){
   return t;
 }
 function activateTab(id){
-  const old=cur(); if(old&&old.editing)syncEditor(old);
+  const old=cur(); if(old&&old.editing){syncEditor(old);saveDrafts();}
   activeId=id; follow=false; stopFollow();
   renderAll();
   const t=cur();
@@ -242,12 +243,12 @@ function closeTab(id){
   renderAll(); persistSession();
 }
 function persistSession(){
-  LS.set('np-session',tabs.filter(t=>t.uri).map(t=>({uri:t.uri,name:t.name,encoding:t.encoding,source:t.source,profileId:t.profileId,remotePath:t.remotePath,command:t.command,active:t.id===activeId})));
+  LS.set('np-session',tabs.filter(t=>t.uri).map(t=>({uri:t.uri,name:t.name,encoding:t.encoding,source:t.source,profileId:t.profileId,remotePath:t.remotePath,command:t.command,authEncrypted:t.authEncrypted,active:t.id===activeId})));
 }
 function pushRecent(t){
   if(!t.uri)return;
   let r=LS.get('np-recent',[]).filter(x=>x.uri!==t.uri);
-  r.unshift({uri:t.uri,name:t.name,encoding:t.encoding,source:t.source,profileId:t.profileId,remotePath:t.remotePath,at:Date.now()});
+  r.unshift({uri:t.uri,name:t.name,encoding:t.encoding,source:t.source,profileId:t.profileId,remotePath:t.remotePath,authEncrypted:t.authEncrypted,at:Date.now()});
   LS.set('np-recent',r.slice(0,12));
 }
 
@@ -272,9 +273,10 @@ function renderTabs(){
 function filteredRows(t){
   const q=query.trim().toLowerCase(); const rows=[];
   const from=tailLimit>0?Math.max(0,t.lines.length-tailLimit):0;
+  const lvRe=level==='ALL'?null:new RegExp('\\b'+(level==='WARN'?'WARN(?:ING)?':level)+'\\b');
   for(let i=from;i<t.lines.length;i++){
     const line=t.lines[i];
-    if(level!=='ALL'&&!new RegExp('\\b'+level+'\\b').test(line))continue;
+    if(lvRe&&!lvRe.test(line))continue;
     if(q&&!line.toLowerCase().includes(q))continue;
     rows.push(i);
   }
@@ -295,16 +297,23 @@ function renderLine(raw){
   out+=highlight(rest);
   return out||' ';
 }
+function decorate(s){
+  return esc(s)
+    .replace(/"[^"]*"/g,'<span class="str">$&</span>')
+    .replace(/\b(\d+(?:\.\d+)?(?:ms|s|MB|KB|%|rows)?)\b/g,'<span class="num">$1</span>');
+}
 function highlight(s){
   const q=query.trim();
-  let html=esc(s)
-    .replace(/(&quot;[^&]*?&quot;|"[^"]*")/g,'<span class="str">$1</span>')
-    .replace(/\b(\d+(?:\.\d+)?(?:ms|s|MB|KB|%|rows)?)\b/g,'<span class="num">$1</span>');
-  if(q){
-    const re=new RegExp('('+q.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+')','ig');
-    html=html.replace(re,'<mark>$1</mark>');
+  if(!q)return decorate(s);
+  /* Split on the raw text first so a query like "span" or "&" can
+     never match inside generated tags or HTML entities. */
+  const lower=s.toLowerCase(), ql=q.toLowerCase();
+  let out='', pos=0, idx;
+  while((idx=lower.indexOf(ql,pos))>=0){
+    out+=decorate(s.slice(pos,idx))+'<mark>'+esc(s.slice(idx,idx+q.length))+'</mark>';
+    pos=idx+q.length;
   }
-  return html;
+  return out+decorate(s.slice(pos));
 }
 let curRows=[];
 function renderView(){
@@ -319,7 +328,12 @@ function renderView(){
   view.classList.toggle('wrap',wrap);
   if(wrap){
     sp.style.height='auto';
-    sp.innerHTML=curRows.map(i=>rowHtml(t,i,0)).join('')||emptyRow();
+    /* Whole-table rendering is the wrap-mode bottleneck; cap it and
+       say so instead of freezing on a huge log. */
+    const capped=curRows.slice(0,3000);
+    sp.innerHTML=(capped.map(i=>rowHtml(t,i,0)).join('')||emptyRow())+
+      (curRows.length>3000?'<div class="row" style="position:static"><div class="ln"></div>'+
+        '<div class="lc" style="color:var(--warn)">换行模式只显示前 3000 行，关掉换行可看全部</div></div>':'');
   }else{
     sp.style.height=(curRows.length*lineH())+'px';
     renderWindow();
@@ -354,7 +368,7 @@ $('view').addEventListener('scroll',()=>{
 function renderStatus(){
   const t=cur();
   if(!t){$('status').innerHTML='<span>Notepad+</span><span class="sp"></span><span>UTF-8</span>';return;}
-  const bytes=new Blob([t.content]).size;
+  const bytes=t.size||t.content.length;
   $('status').innerHTML='<span>'+esc(t.name)+'</span>'+
     '<span>'+t.lines.length+' 行</span><span>'+fmtSize(bytes)+'</span>'+errCountHtml(t)+sourceHtml(t)+
     (t.dirty?'<span class="dirty">● 未保存</span>':'')+
@@ -394,8 +408,10 @@ function focusEditor(){
 function renderGutter(){
   const t=cur(); if(!t)return;
   const n=(t.editing?$('editor').value:t.content).split('\n').length;
-  let s=''; for(let i=1;i<=n;i++)s+=i+'\n';
-  $('gutter').textContent=s;
+  if($('gutter')._n!==n){
+    let s=''; for(let i=1;i<=n;i++)s+=i+'\n';
+    $('gutter').textContent=s; $('gutter')._n=n;
+  }
   $('gutter').scrollTop=$('editor').scrollTop;
 }
 function syncEditor(t){
@@ -403,10 +419,13 @@ function syncEditor(t){
   const v=$('editor').value;
   if(v!==t.content){t.content=v;t.lines=v.split('\n');t.dirty=true;}
 }
+let edTimer=null;
 $('editor').addEventListener('input',()=>{
   const t=cur(); if(!t)return;
   t.dirty=$('editor').value!==t.content||t.dirty;
-  renderGutter(); renderTabs(); renderStatus(); updateLnCol();
+  renderGutter(); updateLnCol();
+  clearTimeout(edTimer);
+  edTimer=setTimeout(()=>{renderTabs();renderStatus();saveDrafts();},300);
 });
 $('editor').addEventListener('scroll',()=>{$('gutter').scrollTop=$('editor').scrollTop;});
 $('editor').addEventListener('keyup',updateLnCol);
@@ -433,8 +452,8 @@ async function openUri(meta){
   try{
     let r;
     if(meta.source==='http'){
-      r=await NF('fetchHttpText',{url:meta.uri});
-      if(r)r.source='http';
+      r=await NF('fetchHttpText',{url:meta.uri,authEncrypted:meta.authEncrypted||''});
+      if(r){r.source='http';r.authEncrypted=meta.authEncrypted||'';}
     }else if(meta.source==='ssh'){
       const p=sshProfile(meta.profileId);
       if(!p){toast('SSH 配置已不存在，请重新连接');return;}
@@ -469,10 +488,12 @@ async function save(t,saveAs){
   syncEditor(t);
   if(!isNative()){t.dirty=false;renderAll();toast('已保存（演示）');return;}
   try{
-    if(t.source==='ssh'&&!saveAs){
+    if(t.truncatedHead&&!saveAs){
+      toast('这是大文件的尾部视图，不能覆盖原文件，已转到另存为'); return save(t,true);
+    }else if(t.source==='ssh'&&!saveAs){
       const p=sshProfile(t.profileId);
       if(!p){toast('SSH 配置已不存在，请另存为本地文件');return save(t,true);}
-      const r=await NF('sshWriteFile',sshOpts(p,{path:t.remotePath,content:t.content,encoding:t.encoding}));
+      const r=await NF('sshWriteFile',sshOpts(p,{path:t.remotePath,content:t.content,encoding:t.encoding,expectedSize:t.size}));
       if(r&&r.revision)t.revision=r.revision; if(r&&r.size!==undefined)t.size=r.size;
     }else if((t.source==='http'||t.source==='exec')&&!saveAs){
       toast('远程内容只读，已转到另存为'); return save(t,true);
@@ -485,9 +506,9 @@ async function save(t,saveAs){
       if(!r||r.cancelled)return;
       t.uri=r.uri||t.uri; t.revision=r.revision||t.revision; if(r.size!==undefined)t.size=r.size;
       if(r.name)t.name=r.name;
-      t.source='local';t.profileId=null;t.remotePath=null;
+      t.source='local';t.profileId=null;t.remotePath=null;t.truncatedHead=false;
     }
-    t.dirty=false; pushRecent(t); renderAll(); toast('文件已保存');
+    t.dirty=false; pushRecent(t); saveDrafts(); renderAll(); toast('文件已保存');
   }catch(e){
     if(e.code==='FILE_CONFLICT')toast('原文件已在其他位置修改，请重新打开比较');
     else if(e.code==='ENCODING_UNREPRESENTABLE')toast('当前编码无法表示全部字符，请另存为 UTF-8');
@@ -506,11 +527,11 @@ function startFollow(){
     /* One poll at a time: an SSH/HTTP round trip can take longer than
        the 2s interval, and overlapping polls with the same offset
        would append the same lines twice. */
-    if(followBusy||!t||!t.uri||t.editing||t.source==='exec'||!isNative())return;
+    if(followBusy||document.hidden||!t||!t.uri||t.editing||t.source==='exec'||!isNative())return;
     followBusy=true;
     try{
       let r;
-      if(t.source==='http')r=await NF('fetchHttpTail',{url:t.uri,offset:t.size||0,encoding:t.encoding});
+      if(t.source==='http')r=await NF('fetchHttpTail',{url:t.uri,offset:t.size||0,encoding:t.encoding,authEncrypted:t.authEncrypted});
       else if(t.source==='ssh'){
         const p=sshProfile(t.profileId); if(!p)throw new Error('SSH 配置已不存在');
         r=await NF('sshTail',sshOpts(p,{path:t.remotePath,offset:t.size||0,encoding:t.encoding}));
@@ -522,7 +543,7 @@ function startFollow(){
         const full=await reloadTabData(t);
         if(full&&full.content!==undefined&&cur()===t&&follow){
           t.content=full.content;t.lines=full.content.split('\n');
-          t.revision=full.revision;t.size=full.size||0;
+          t.revision=full.revision;t.size=full.size||0;t.truncatedHead=!!full.truncatedHead;
           renderView(); v.scrollTop=v.scrollHeight;
         }
         return;
@@ -532,6 +553,12 @@ function startFollow(){
         const parts=r.content.split('\n');
         t.lines[t.lines.length-1]+=parts[0];
         for(let i=1;i<parts.length;i++)t.lines.push(parts[i]);
+        /* Bound memory on an endless tail: keep the last 20000 lines. */
+        if(t.lines.length>30000){
+          t.lines=t.lines.slice(-20000);
+          t.content=t.lines.join('\n');
+          t.truncatedHead=true;
+        }
         renderView(); v.scrollTop=v.scrollHeight;
       }
       if(r.offset!==undefined)t.size=r.offset;
@@ -578,7 +605,7 @@ function moreMenu(){
     else if(a==='reload'&&t){
       try{const r=await reloadTabData(t);
         if(r&&r.content!==undefined){t.content=r.content;t.lines=r.content.split('\n');
-          t.revision=r.revision;t.size=r.size||0;t.dirty=false;renderAll();toast('已重新读取');}}
+          t.revision=r.revision;t.size=r.size||0;t.truncatedHead=!!r.truncatedHead;t.dirty=false;renderAll();toast('已重新读取');}}
       catch(e){toast(e.message||'重新读取失败');}
     }
     else if(a==='url')urlSheet();
@@ -596,12 +623,15 @@ function toggleTheme(){settings.light=!settings.light;applySettings();renderView
 
 /* ---------- usability helpers ---------- */
 function errCountHtml(t){
-  let n=0; for(const l of t.lines)if(/\b(ERROR|FATAL)\b/.test(l))n++;
-  return n?'<span class="errct">'+n+' ERROR</span>':'';
+  if(t._errFor!==t.lines.length){
+    let n=0; for(const l of t.lines)if(/\b(ERROR|FATAL)\b/.test(l))n++;
+    t._errCount=n; t._errFor=t.lines.length;
+  }
+  return t._errCount?'<span class="errct">'+t._errCount+' ERROR</span>':'';
 }
 function sourceHtml(t){
   const label={http:'HTTP',ssh:'SSH',exec:'SSH 命令'}[t.source];
-  return label?'<span>'+label+'</span>':'';
+  return (label?'<span>'+label+'</span>':'')+(t.truncatedHead?'<span class="errct">仅尾部 5MB</span>':'');
 }
 function jumpError(dir){
   const t=cur(); if(!t){toast('先打开一个文件');return;}
@@ -693,11 +723,12 @@ const memProfiles={};
 function sshProfile(id){return memProfiles[id]||sshProfiles().find(p=>p.id===id)||null;}
 function sshOpts(p,extra){
   return Object.assign({host:p.host,port:p.port||22,username:p.username,
-    passwordEncrypted:p.passwordEncrypted||'',privateKeyEncrypted:p.privateKeyEncrypted||''},extra||{});
+    passwordEncrypted:p.passwordEncrypted||'',privateKeyEncrypted:p.privateKeyEncrypted||'',
+    passphraseEncrypted:p.passphraseEncrypted||''},extra||{});
 }
 async function reloadTabData(t){
   if(t.source==='http'){
-    const r=await NF('fetchHttpText',{url:t.uri}); if(r)r.source='http'; return r;
+    const r=await NF('fetchHttpText',{url:t.uri,authEncrypted:t.authEncrypted}); if(r){r.source='http';r.authEncrypted=t.authEncrypted;} return r;
   }
   if(t.source==='ssh'){
     const p=sshProfile(t.profileId); if(!p)throw new Error('SSH 配置已不存在');
@@ -726,9 +757,17 @@ function urlSheet(){
     if(!/^https?:\/\//i.test(url))url='http://'+url;
     closeSheet(); toast('正在打开…');
     try{
-      const r=await NF('fetchHttpText',{url});
+      /* user:pass@host credentials are encrypted and stripped from
+         the stored URL so they never sit in plain local storage. */
+      let authEncrypted='';
+      const m=url.match(/^(https?:\/\/)([^/@]+)@(.+)$/i);
+      if(m&&isNative()){
+        authEncrypted=(await NF('encryptSecret',{plain:decodeURIComponent(m[2])})).encrypted;
+        url=m[1]+m[3];
+      }
+      const r=await NF('fetchHttpText',{url,authEncrypted});
       if(!r||r.content===undefined){toast('无法打开该地址');return;}
-      r.source='http';
+      r.source='http'; r.authEncrypted=authEncrypted;
       const t=addTab(r); pushRecent(t);
       LS.set('np-urls',[url].concat(recent.filter(x=>x!==url)).slice(0,8));
     }catch(e){toast(e.message||'无法打开该地址');}
@@ -743,13 +782,15 @@ function sshSheet(editProfile){
   showSheet('<h3>SSH 连接</h3>'+
     (profiles.length&&!editProfile?profiles.map((x,i)=>
       '<button class="sitem" data-p="'+i+'"><span>'+esc(x.name||x.host)+
-      '<span class="path">'+esc(x.username+'@'+x.host+':'+(x.port||22))+'</span></span><small>连接</small></button>').join('')+
+      '<span class="path">'+esc(x.username+'@'+x.host+':'+(x.port||22))+'</span></span>'+
+      '<small data-del="'+i+'" style="color:var(--err);padding:6px">删除</small></button>').join('')+
       '<h3 style="margin-top:14px">新建连接</h3>':'')+
     '<div class="frow"><div class="fitem" style="flex:2"><label>主机</label><input id="f-host" placeholder="192.168.1.10 或 example.com" value="'+esc(p.host||'')+'" autocapitalize="off" autocomplete="off"></div>'+
     '<div class="fitem"><label>端口</label><input id="f-port" type="number" value="'+(p.port||22)+'"></div></div>'+
     '<div class="fitem"><label>用户名</label><input id="f-user" placeholder="root / ubuntu" value="'+esc(p.username||'')+'" autocapitalize="off" autocomplete="off"></div>'+
     '<div class="fitem"><label>密码（用私钥可留空）</label><input id="f-pass" type="password" autocomplete="off"></div>'+
     '<div class="fitem"><label>私钥（可选，粘贴 PEM 内容）</label><textarea id="f-key" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea></div>'+
+    '<div class="fitem"><label>私钥口令（私钥有口令时填）</label><input id="f-passphrase" type="password" autocomplete="off"></div>'+
     '<label class="chk"><input type="checkbox" id="f-remember" checked> 记住连接（密码/私钥加密保存在本机）</label>'+
     '<div class="seg" id="f-mode">'+
       '<button data-m="file" class="on">读文件</button><button data-m="dir">浏览目录</button><button data-m="exec">执行命令</button></div>'+
@@ -765,11 +806,19 @@ function sshSheet(editProfile){
     $('f-target-label').textContent=labels[mode];
     $('f-target').placeholder=placeholders[mode];
   });
-  $('sheet-body').querySelectorAll('[data-p]').forEach(b=>b.onclick=()=>sshSheet(profiles[+b.dataset.p]));
+  $('sheet-body').querySelectorAll('[data-p]').forEach(b=>b.onclick=e=>{
+    if(e.target.dataset.del!==undefined){
+      const gone=profiles.splice(+e.target.dataset.del,1)[0];
+      LS.set('np-ssh-profiles',profiles);
+      if(gone)delete memProfiles[gone.id];
+      toast('已删除该连接'); sshSheet(); return;
+    }
+    sshSheet(profiles[+b.dataset.p]);
+  });
   $('f-ssh-go').onclick=async()=>{
     const host=$('f-host').value.trim(), username=$('f-user').value.trim();
     const port=parseInt($('f-port').value,10)||22;
-    const password=$('f-pass').value, privateKey=$('f-key').value.trim();
+    const password=$('f-pass').value, privateKey=$('f-key').value.trim(), passphrase=$('f-passphrase').value;
     const target=$('f-target').value.trim();
     if(!host||!username){toast('请填写主机和用户名');return;}
     if(mode!=='dir'&&!target){toast(mode==='exec'?'请输入命令':'请输入远程文件路径');return;}
@@ -780,18 +829,21 @@ function sshSheet(editProfile){
       const remember=$('f-remember').checked;
       let passwordEncrypted=profile?profile.passwordEncrypted||'':'';
       let privateKeyEncrypted=profile?profile.privateKeyEncrypted||'':'';
+      let passphraseEncrypted=profile?profile.passphraseEncrypted||'':'';
       if(password)passwordEncrypted=(await NF('encryptSecret',{plain:password})).encrypted;
       if(privateKey)privateKeyEncrypted=(await NF('encryptSecret',{plain:privateKey})).encrypted;
+      if(passphrase)passphraseEncrypted=(await NF('encryptSecret',{plain:passphrase})).encrypted;
       if(!profile){
         profile={id:'ssh'+Date.now(),name:host,host,port,username,passwordEncrypted:'',privateKeyEncrypted:''};
         profiles.push(profile);
       }
       profile.passwordEncrypted=passwordEncrypted;
       profile.privateKeyEncrypted=privateKeyEncrypted;
+      profile.passphraseEncrypted=passphraseEncrypted;
       memProfiles[profile.id]=profile;
       if(remember)LS.set('np-ssh-profiles',profiles);
       const opts=Object.assign(sshOpts(profile),
-        password?{password}:{},privateKey?{privateKey}:{});
+        password?{password}:{},privateKey?{privateKey}:{},passphrase?{passphrase}:{});
       if(mode==='dir'){
         const r=await NF('sshListDir',Object.assign({},opts,{path:target||'.'}));
         sshDirSheet(profile,opts,r);
@@ -844,6 +896,36 @@ function sshDirSheet(profile,opts,r){
   });
 }
 
+/* Unsaved drafts survive an app kill (small ones only). */
+function saveDrafts(){
+  const drafts={};
+  for(const t of tabs){
+    if(t.editing)syncEditor(t);
+    if(t.dirty&&t.content.length<200000)
+      drafts[t.uri||('name:'+t.name)]={name:t.name,content:t.content,encoding:t.encoding};
+  }
+  LS.set('np-drafts',drafts);
+}
+function restoreDrafts(){
+  const drafts=LS.get('np-drafts',{});
+  for(const key of Object.keys(drafts)){
+    const d=drafts[key];
+    const t=tabs.find(x=>(x.uri||('name:'+x.name))===key);
+    if(t){
+      if(t.content!==d.content){
+        t.content=d.content;t.lines=d.content.split('\n');t.dirty=true;
+        toast('已恢复「'+t.name+'」的未保存草稿');
+      }
+    }else if(key.startsWith('name:')){
+      addTab({name:d.name,content:d.content,encoding:d.encoding,dirty:true,editing:true},false);
+    }
+  }
+}
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden)saveDrafts();
+  else if(follow)setWakeLock(true);
+});
+
 /* ---------- wiring ---------- */
 $('b-open').onclick=openFile;
 $('e-open').onclick=openFile;
@@ -862,7 +944,9 @@ $('b-search').onclick=()=>{
   if(s.classList.contains('open'))setTimeout(()=>$('q').focus(),60);
   else{query='';$('q').value='';level='ALL';renderChips();renderView();}
 };
-$('q').addEventListener('input',e=>{query=e.target.value;renderView();});
+let qTimer=null;
+$('q').addEventListener('input',e=>{query=e.target.value;
+  clearTimeout(qTimer); qTimer=setTimeout(renderView,120);});
 $('b-wrap').onclick=()=>{wrap=!wrap;const t=cur();if(t)t.scroll=0;$('view').scrollTop=0;
   $('editor').classList.toggle('wrap',wrap);renderView();renderBottom();};
 $('b-follow').onclick=()=>{
@@ -933,7 +1017,7 @@ async function restoreSession(){
     for(const s of session){
       try{
         let r;
-        if(s.source==='http'){r=await NF('fetchHttpText',{url:s.uri});if(r)r.source='http';}
+        if(s.source==='http'){r=await NF('fetchHttpText',{url:s.uri,authEncrypted:s.authEncrypted||''});if(r){r.source='http';r.authEncrypted=s.authEncrypted||'';}}
         else if(s.source==='ssh'){
           const p=sshProfile(s.profileId); if(!p)continue;
           r=await NF('sshReadFile',sshOpts(p,{path:s.remotePath}));
@@ -951,6 +1035,7 @@ async function restoreSession(){
     const act=session.findIndex(s=>s.active);
     if(tabs.length)activateTab(tabs[Math.min(Math.max(act,0),tabs.length-1)].id);
   }
+  restoreDrafts();
   renderAll();
 }
 /* Capacitor bridge may be injected after page load; wait for it */

@@ -275,7 +275,7 @@ public class NotepadFilesPlugin extends Plugin {
         }
         new Thread(() -> {
             try {
-                resolveOnUi(call, RemoteFiles.httpRead(url.trim()));
+                resolveOnUi(call, RemoteFiles.httpRead(url.trim(), call.getString("authEncrypted")));
             } catch (Exception error) {
                 rejectOnUi(call, error.getMessage() == null ? "无法打开该地址。" : error.getMessage(), null, error);
             }
@@ -289,7 +289,7 @@ public class NotepadFilesPlugin extends Plugin {
         String encoding = call.getString("encoding", "utf-8");
         new Thread(() -> {
             try {
-                resolveOnUi(call, RemoteFiles.httpTail(url, offset, encoding));
+                resolveOnUi(call, RemoteFiles.httpTail(url, offset, encoding, call.getString("authEncrypted")));
             } catch (Exception error) {
                 rejectOnUi(call, "跟随读取失败。", null, error);
             }
@@ -312,6 +312,11 @@ public class NotepadFilesPlugin extends Plugin {
             cfg.privateKey = RemoteFiles.decryptSecret(keyEncrypted);
         }
         cfg.passphrase = call.getString("passphrase");
+        String passEncrypted = call.getString("passphraseEncrypted");
+        if ((cfg.passphrase == null || cfg.passphrase.isEmpty()) &&
+            passEncrypted != null && !passEncrypted.isEmpty()) {
+            cfg.passphrase = RemoteFiles.decryptSecret(passEncrypted);
+        }
         if (cfg.host == null || cfg.host.trim().isEmpty() ||
             cfg.username == null || cfg.username.trim().isEmpty()) {
             throw new Exception("请填写 SSH 主机和用户名。");
@@ -362,7 +367,8 @@ public class NotepadFilesPlugin extends Plugin {
         String path = call.getString("path");
         String content = call.getString("content", "");
         String encoding = call.getString("encoding", "utf-8");
-        sshAsync(call, "notepad-ssh-write", cfg -> RemoteFiles.sshWriteFile(getContext(), cfg, path, content, encoding));
+        long expectedSize = call.getData().optLong("expectedSize", -1L);
+        sshAsync(call, "notepad-ssh-write", cfg -> RemoteFiles.sshWriteFile(getContext(), cfg, path, content, encoding, expectedSize));
     }
 
     @PluginMethod
@@ -460,15 +466,27 @@ public class NotepadFilesPlugin extends Plugin {
     }
 
     private JSObject readUri(Uri uri) throws Exception {
-        byte[] bytes = readAllBytes(uri);
+        long totalSize = querySize(uri);
+        boolean truncatedHead = totalSize > MAX_FILE_BYTES;
+        byte[] bytes;
+        if (truncatedHead) {
+            long window = 5L * 1024 * 1024;
+            bytes = RemoteFiles.dropPartialFirstLine(readRange(uri, totalSize - window, window));
+        } else {
+            bytes = readAllBytes(uri);
+            totalSize = bytes.length;
+        }
         TextFileCodec.DecodedText decoded = TextFileCodec.decode(bytes);
         JSObject ret = new JSObject();
         ret.put("name", getDisplayName(uri));
         ret.put("content", decoded.text);
         ret.put("encoding", decoded.encoding);
         ret.put("uri", uri.toString());
-        ret.put("size", bytes.length);
-        ret.put("revision", revisionOf(bytes));
+        ret.put("size", totalSize);
+        ret.put("truncatedHead", truncatedHead);
+        if (!truncatedHead) {
+            ret.put("revision", revisionOf(bytes));
+        }
         return ret;
     }
 

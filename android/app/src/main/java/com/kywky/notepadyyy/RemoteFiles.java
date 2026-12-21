@@ -24,6 +24,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.util.Properties;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.Vector;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -49,12 +51,21 @@ final class RemoteFiles {
 
     /* ---------------- HTTP ---------------- */
 
-    static JSObject httpRead(String urlString) throws Exception {
-        HttpURLConnection conn = openHttp(urlString, -1);
+    static JSObject httpRead(String urlString, String authEncrypted) throws Exception {
+        HttpURLConnection conn = openHttp(urlString, -1, authEncrypted);
         try {
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
                 throw new Exception("HTTP " + code + "，无法打开该地址。");
+            }
+            String contentType = conn.getContentType();
+            if (contentType != null && contentType.toLowerCase().contains("text/html")) {
+                throw new Exception("该地址返回的是网页而不是文本文件，请填日志文件的直达地址。");
+            }
+            long length = conn.getContentLengthLong();
+            if (length > MAX_FILE_BYTES) {
+                conn.disconnect();
+                return httpReadTailWindow(urlString, authEncrypted, length);
             }
             byte[] bytes = readCapped(conn.getInputStream(), MAX_FILE_BYTES);
             TextFileCodec.DecodedText decoded = TextFileCodec.decode(bytes);
@@ -71,8 +82,43 @@ final class RemoteFiles {
         }
     }
 
-    static JSObject httpTail(String urlString, long offset, String encoding) throws Exception {
-        HttpURLConnection conn = openHttp(urlString, offset);
+    private static JSObject httpReadTailWindow(String urlString, String authEncrypted, long totalSize)
+        throws Exception {
+        long window = 5L * 1024 * 1024;
+        HttpURLConnection conn = openHttp(urlString, totalSize - window, authEncrypted);
+        try {
+            if (conn.getResponseCode() != 206) {
+                throw new Exception("文件超过 50 MiB 且服务器不支持分段读取，无法打开。");
+            }
+            byte[] bytes = readCapped(conn.getInputStream(), window + 1024);
+            TextFileCodec.DecodedText decoded = TextFileCodec.decode(dropPartialFirstLine(bytes));
+            JSObject ret = new JSObject();
+            ret.put("name", nameFromUrl(urlString));
+            ret.put("content", decoded.text);
+            ret.put("encoding", decoded.encoding);
+            ret.put("uri", urlString);
+            ret.put("size", totalSize);
+            ret.put("truncatedHead", true);
+            return ret;
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    static byte[] dropPartialFirstLine(byte[] bytes) {
+        for (int i = 0; i < Math.min(bytes.length, 65536); i++) {
+            if (bytes[i] == '\n') {
+                byte[] rest = new byte[bytes.length - i - 1];
+                System.arraycopy(bytes, i + 1, rest, 0, rest.length);
+                return rest;
+            }
+        }
+        return bytes;
+    }
+
+    static JSObject httpTail(String urlString, long offset, String encoding, String authEncrypted)
+        throws Exception {
+        HttpURLConnection conn = openHttp(urlString, offset, authEncrypted);
         try {
             int code = conn.getResponseCode();
             JSObject ret = new JSObject();
@@ -102,7 +148,7 @@ final class RemoteFiles {
             if (code != 206) {
                 throw new Exception("HTTP " + code + "，跟随读取失败。");
             }
-            byte[] appended = readCapped(conn.getInputStream(), MAX_TAIL_BYTES);
+            byte[] appended = readUpTo(conn.getInputStream(), MAX_TAIL_BYTES);
             int holdBack = TextFileCodec.incompleteTailBytes(appended, encoding);
             int usable = appended.length - holdBack;
             byte[] usableBytes = new byte[usable];
@@ -117,7 +163,8 @@ final class RemoteFiles {
         }
     }
 
-    private static HttpURLConnection openHttp(String urlString, long rangeFrom) throws Exception {
+    private static HttpURLConnection openHttp(String urlString, long rangeFrom, String authEncrypted)
+        throws Exception {
         URL url = new URL(urlString);
         if (!"http".equals(url.getProtocol()) && !"https".equals(url.getProtocol())) {
             throw new Exception("只支持 http:// 或 https:// 地址。");
@@ -128,6 +175,16 @@ final class RemoteFiles {
         conn.setInstanceFollowRedirects(true);
         conn.setRequestProperty("User-Agent", "Notepad+/0.6 (Android log viewer)");
         conn.setRequestProperty("Accept", "text/plain, text/*, */*");
+        String userInfo = url.getUserInfo();
+        if (userInfo != null && !userInfo.isEmpty()) {
+            conn.setRequestProperty("Authorization", "Basic " +
+                Base64.encodeToString(java.net.URLDecoder.decode(userInfo, "UTF-8")
+                    .getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP));
+        } else if (authEncrypted != null && !authEncrypted.isEmpty()) {
+            conn.setRequestProperty("Authorization", "Basic " +
+                Base64.encodeToString(decryptSecret(authEncrypted)
+                    .getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP));
+        }
         if (rangeFrom > 0) {
             conn.setRequestProperty("Range", "bytes=" + rangeFrom + "-");
         }
@@ -160,6 +217,30 @@ final class RemoteFiles {
         String passphrase;
     }
 
+    /* Reuse one SSH session per server: follow mode polls every 2s and
+       a fresh handshake+auth each time is slow, spams server logs and
+       can trip fail2ban. Sessions are evicted on any failure. */
+    private static final Map<String, Session> SESSION_CACHE = new ConcurrentHashMap<>();
+
+    private static String sessionKey(SshConfig cfg) {
+        return cfg.username + "@" + cfg.host + ":" + cfg.port;
+    }
+
+    private static Session acquire(Context context, SshConfig cfg) throws Exception {
+        Session cached = SESSION_CACHE.get(sessionKey(cfg));
+        if (cached != null && cached.isConnected()) {
+            return cached;
+        }
+        Session session = acquire(context, cfg);
+        SESSION_CACHE.put(sessionKey(cfg), session);
+        return session;
+    }
+
+    private static void evict(SshConfig cfg, Session session) {
+        SESSION_CACHE.remove(sessionKey(cfg), session);
+        try { session.disconnect(); } catch (Exception ignored) {}
+    }
+
     private static Session connect(Context context, SshConfig cfg) throws Exception {
         JSch jsch = new JSch();
         jsch.setHostKeyRepository(new PinningHostKeyRepository(context));
@@ -186,6 +267,8 @@ final class RemoteFiles {
         Properties config = new Properties();
         config.put("StrictHostKeyChecking", "yes");
         config.put("PreferredAuthentications", "publickey,password,keyboard-interactive");
+        session.setServerAliveInterval(30000);
+        session.setServerAliveCountMax(3);
         session.setConfig(config);
         session.setTimeout(TIMEOUT_MS);
         session.connect(TIMEOUT_MS);
@@ -193,34 +276,48 @@ final class RemoteFiles {
     }
 
     static JSObject sshReadFile(Context context, SshConfig cfg, String path) throws Exception {
-        Session session = connect(context, cfg);
+        Session session = acquire(context, cfg);
         try {
             ChannelSftp sftp = openSftp(session);
             try {
                 SftpATTRS attrs = sftp.stat(path);
-                if (attrs.getSize() > MAX_FILE_BYTES) {
-                    throw new Exception("远程文件超过 50 MiB 安全上限，请用命令模式 tail 一部分。");
+                long totalSize = attrs.getSize();
+                boolean truncatedHead = totalSize > MAX_FILE_BYTES;
+                byte[] bytes;
+                if (truncatedHead) {
+                    /* Huge log: open only the last 5 MiB. size stays the
+                       real file size so follow mode continues from EOF,
+                       and truncatedHead tells the UI not to save back. */
+                    long window = 5L * 1024 * 1024;
+                    try (InputStream in = sftp.get(path, null, totalSize - window)) {
+                        bytes = dropPartialFirstLine(readUpTo(in, window));
+                    }
+                } else {
+                    bytes = readCapped(sftp.get(path), MAX_FILE_BYTES);
                 }
-                byte[] bytes = readCapped(sftp.get(path), MAX_FILE_BYTES);
                 TextFileCodec.DecodedText decoded = TextFileCodec.decode(bytes);
                 JSObject ret = new JSObject();
                 ret.put("name", baseName(path));
                 ret.put("content", decoded.text);
                 ret.put("encoding", decoded.encoding);
-                ret.put("size", bytes.length);
-                ret.put("revision", revisionOf(bytes));
+                ret.put("size", totalSize);
+                ret.put("truncatedHead", truncatedHead);
+                if (!truncatedHead) {
+                    ret.put("revision", revisionOf(bytes));
+                }
                 return ret;
             } finally {
                 sftp.disconnect();
             }
-        } finally {
-            session.disconnect();
+        } catch (Exception e) {
+            evict(cfg, session);
+            throw e;
         }
     }
 
     static JSObject sshTail(Context context, SshConfig cfg, String path, long offset, String encoding)
         throws Exception {
-        Session session = connect(context, cfg);
+        Session session = acquire(context, cfg);
         try {
             ChannelSftp sftp = openSftp(session);
             try {
@@ -236,7 +333,7 @@ final class RemoteFiles {
                 byte[] appended = new byte[0];
                 if (size > offset) {
                     try (InputStream in = sftp.get(path, null, offset)) {
-                        appended = readCapped(in, MAX_TAIL_BYTES);
+                        appended = readUpTo(in, MAX_TAIL_BYTES);
                     }
                 }
                 int holdBack = TextFileCodec.incompleteTailBytes(appended, encoding);
@@ -251,18 +348,27 @@ final class RemoteFiles {
             } finally {
                 sftp.disconnect();
             }
-        } finally {
-            session.disconnect();
+        } catch (Exception e) {
+            evict(cfg, session);
+            throw e;
         }
     }
 
     static JSObject sshWriteFile(
-        Context context, SshConfig cfg, String path, String content, String encoding
+        Context context, SshConfig cfg, String path, String content, String encoding,
+        long expectedSize
     ) throws Exception {
         byte[] bytes = TextFileCodec.encode(content, encoding);
-        Session session = connect(context, cfg);
+        Session session = acquire(context, cfg);
         try {
             ChannelSftp sftp = openSftp(session);
+            if (expectedSize >= 0) {
+                long currentSize = sftp.stat(path).getSize();
+                if (currentSize != expectedSize) {
+                    sftp.disconnect();
+                    throw new Exception("远程文件已被其他程序修改（大小已变化），已拒绝覆盖，请重新打开比较。");
+                }
+            }
             try (OutputStream out = sftp.put(path, ChannelSftp.OVERWRITE)) {
                 out.write(bytes);
             } finally {
@@ -273,13 +379,14 @@ final class RemoteFiles {
             ret.put("size", bytes.length);
             ret.put("revision", revisionOf(bytes));
             return ret;
-        } finally {
-            session.disconnect();
+        } catch (Exception e) {
+            evict(cfg, session);
+            throw e;
         }
     }
 
     static JSObject sshListDir(Context context, SshConfig cfg, String path) throws Exception {
-        Session session = connect(context, cfg);
+        Session session = acquire(context, cfg);
         try {
             ChannelSftp sftp = openSftp(session);
             try {
@@ -310,13 +417,14 @@ final class RemoteFiles {
             } finally {
                 sftp.disconnect();
             }
-        } finally {
-            session.disconnect();
+        } catch (Exception e) {
+            evict(cfg, session);
+            throw e;
         }
     }
 
     static JSObject sshExec(Context context, SshConfig cfg, String command) throws Exception {
-        Session session = connect(context, cfg);
+        Session session = acquire(context, cfg);
         try {
             ChannelExec channel = (ChannelExec) session.openChannel("exec");
             channel.setCommand(command);
@@ -325,26 +433,57 @@ final class RemoteFiles {
             channel.setErrStream(errBuffer);
             InputStream in = channel.getInputStream();
             channel.connect(TIMEOUT_MS);
-            byte[] bytes = readCapped(in, MAX_TAIL_BYTES);
+            /* Poll with a deadline so a never-ending command (tail -f
+               typed by mistake) returns what it printed instead of
+               hanging the tab forever. */
+            ByteArrayOutputStream outBuffer = new ByteArrayOutputStream();
+            byte[] chunk = new byte[16384];
             long deadline = System.currentTimeMillis() + 30000;
-            while (!channel.isClosed() && System.currentTimeMillis() < deadline) {
-                Thread.sleep(100);
+            boolean timedOut = false;
+            while (true) {
+                int available = in.available();
+                if (available > 0) {
+                    int read = in.read(chunk, 0, Math.min(chunk.length, available));
+                    if (read == -1) {
+                        break;
+                    }
+                    if (outBuffer.size() + read > MAX_TAIL_BYTES) {
+                        outBuffer.write(chunk, 0, (int) (MAX_TAIL_BYTES - outBuffer.size()));
+                        break;
+                    }
+                    outBuffer.write(chunk, 0, read);
+                } else if (channel.isClosed()) {
+                    break;
+                } else if (System.currentTimeMillis() > deadline) {
+                    timedOut = true;
+                    break;
+                } else {
+                    Thread.sleep(60);
+                }
             }
             int exitStatus = channel.getExitStatus();
             channel.disconnect();
-            String text = new String(bytes, StandardCharsets.UTF_8);
+            byte[] bytes = outBuffer.toByteArray();
+            TextFileCodec.DecodedText decoded = TextFileCodec.decode(bytes);
+            String text = decoded.text;
+            if (timedOut) {
+                text += "\n[命令 30 秒未结束，已停止并显示已输出部分]";
+            } else if (bytes.length >= MAX_TAIL_BYTES) {
+                text += "\n[输出超过 8 MiB，已截断]";
+            }
             String err = errBuffer.toString(StandardCharsets.UTF_8.name());
             if (!err.trim().isEmpty()) {
                 text = text + (text.endsWith("\n") || text.isEmpty() ? "" : "\n") + err;
             }
             JSObject ret = new JSObject();
             ret.put("content", text);
-            ret.put("encoding", "utf-8");
+            ret.put("encoding", decoded.encoding);
             ret.put("size", bytes.length);
             ret.put("exitStatus", exitStatus);
             return ret;
-        } finally {
-            session.disconnect();
+        } catch (Exception e) {
+            evict(cfg, session);
+            throw e;
         }
     }
 
@@ -463,6 +602,18 @@ final class RemoteFiles {
     }
 
     /* ---------------- shared ---------------- */
+
+    /** Reads at most maxBytes; extra data stays for the next poll. */
+    private static byte[] readUpTo(InputStream in, long maxBytes) throws Exception {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        byte[] data = new byte[16384];
+        int read;
+        while (buffer.size() < maxBytes &&
+               (read = in.read(data, 0, (int) Math.min(data.length, maxBytes - buffer.size()))) != -1) {
+            buffer.write(data, 0, read);
+        }
+        return buffer.toByteArray();
+    }
 
     private static byte[] readCapped(InputStream in, long maxBytes) throws Exception {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
