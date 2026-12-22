@@ -35,18 +35,22 @@ jobs:
       # ubuntu-latest runners already ship the Android SDK
       # (ANDROID_SDK_ROOT); android-actions/setup-android@v3 now
       # fails on current runners, so use the preinstalled SDK.
+      # Cache into the workspace, NOT ~/.android: runner images ship
+      # their own debug.keystore there, cache restore cannot overwrite
+      # it, and every runner's key differs -- which made every build
+      # un-upgradable over the previous one.
       - name: Restore stable test signing key
         uses: actions/cache@v4
         with:
-          path: ~/.android/debug.keystore
-          key: notepad-plus-debug-keystore-v1
+          path: .ci-signing/debug.keystore
+          key: notepad-plus-debug-keystore-v2
 
-      - name: Create test signing key
+      - name: Install stable test signing key
         run: |
-          mkdir -p "$HOME/.android"
-          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+          mkdir -p .ci-signing "$HOME/.android"
+          if [ ! -f .ci-signing/debug.keystore ]; then
             keytool -genkeypair -v \
-              -keystore "$HOME/.android/debug.keystore" \
+              -keystore .ci-signing/debug.keystore \
               -storepass android \
               -alias androiddebugkey \
               -keypass android \
@@ -55,6 +59,9 @@ jobs:
               -keysize 2048 \
               -validity 10000
           fi
+          cp .ci-signing/debug.keystore "$HOME/.android/debug.keystore"
+          keytool -list -v -keystore "$HOME/.android/debug.keystore" \
+            -storepass android -alias androiddebugkey | grep -E 'SHA256:|Owner:'
 
       - name: Install Android SDK packages
         run: |
