@@ -36,7 +36,7 @@ button{font-family:inherit;cursor:pointer}
 #top .sp{flex:1}
 .tbtn{border:0;background:transparent;color:var(--mut);font-size:13px;padding:5px 7px;border-radius:7px}
 .tbtn:active{background:var(--bar2)}
-#orient{border:1px solid var(--bd);border-radius:99px;padding:4px 10px;color:var(--tx);
+#orient{display:flex;align-items:center;gap:4px;border:1px solid var(--bd);border-radius:99px;padding:4px 10px;color:var(--tx);
   background:var(--bar);font-size:12px;flex:none}
 #orient:active{background:var(--bar2)}
 
@@ -149,6 +149,8 @@ mark{background:var(--sel);color:inherit;border-radius:2px;padding:0 1px}
 .chk{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--mut);padding:4px 2px 10px}
 .row.flash{background:var(--sel)!important}
 .row.ctx{opacity:.55}
+.row.curmatch{background:rgba(122,162,247,.16)}
+.row.curmatch mark{background:#e0af68;color:#1b1d21}
 .row.ctx .ln{color:var(--acc)}
 #status .alertct{color:var(--err);font-weight:700}
 #status .errct{color:var(--err)}
@@ -192,15 +194,16 @@ mark{background:var(--sel);color:inherit;border-radius:2px;padding:0 1px}
 <div id="top">
   <div id="logo">&gt;_</div><div id="appname">Notepad+</div><div class="sp"></div>
   <button class="tbtn" id="fsd">A-</button><button class="tbtn" id="fsu">A+</button>
-  <button class="tbtn" id="orient" title="屏幕方向">⟳ 自动</button><button class="tbtn" id="theme" title="主题">◐</button>
+  <button class="tbtn" id="orient" title="屏幕方向"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M20 12a8 8 0 1 1-2.3-5.6"/><path d="M20 3v4h-4"/></svg><span id="orient-t">自动</span></button><button class="tbtn" id="theme" title="主题">◐</button>
 </div>
 <div id="tabs"></div>
 <div id="search">
-  <div id="qwrap"><span>⌕</span><input id="q" placeholder="过滤：关键字 -排除词，点行号看上下文" autocomplete="off"></div>
+  <div id="qwrap"><span>⌕</span><input id="q" placeholder="查找" autocomplete="off"></div>
   <span id="qcount"></span>
   <button class="chip" id="find-prev" title="上一个匹配">↑</button>
   <button class="chip" id="find-next" title="下一个匹配">↓</button>
-  <span id="chips"></span><button class="chip" id="err-prev">↑ 错误</button><button class="chip" id="err-next">↓ 错误</button>
+  <button class="chip" id="chip-case" title="区分大小写">Aa</button>
+  <button class="chip" id="chip-regex" title="正则表达式">.*</button>
 </div>
 <div id="main">
   <div id="view"><div id="spacer"></div></div>
@@ -208,7 +211,7 @@ mark{background:var(--sel);color:inherit;border-radius:2px;padding:0 1px}
   <div id="empty">
     <div class="big">&gt;_</div>
     <h1>看日志，就这么简单</h1>
-    <p>打开一个日志或文本文件<br>级别上色 · 关键字过滤 · 跟随尾部</p>
+    <p>打开一个日志或文本文件<br>查找高亮 · 跟随尾部 · 捏合缩放</p>
     <button class="ebtn pri" id="e-open">打开文件</button>
     <button class="ebtn" id="e-dir">打开目录</button>
     <button class="ebtn" id="e-new">新建文本</button>
@@ -241,7 +244,7 @@ const LS={get(k,d){try{const v=localStorage.getItem(k);return v?JSON.parse(v):d}
 
 let tabs=[];           // {id,name,content,lines,encoding,uri,revision,dirty,editing}
 let activeId=null;
-let query='', level='ALL', wrap=false, follow=false, followTimer=null, tailLimit=0, wakeLock=null;
+let query='', wrap=false, caseSensitive=false, matchLines=[], follow=false, followTimer=null, tailLimit=0, wakeLock=null;
 let regexMode=false, contextLines=new Set(), alertCount=0, lastAlertAt=0, findIdx=-1;
 let settings=LS.get('np-settings',{fs:12.5,light:false,alertOn:true,alertKeyword:'',orientation:'auto'});
 let seq=0;
@@ -295,8 +298,8 @@ function pushRecent(t){
 function applySettings(){
   document.documentElement.style.setProperty('--fs',settings.fs+'px');
   document.body.classList.toggle('light',!!settings.light);
-  const labels={auto:'⟳ 自动',portrait:'⟳ 竖屏',landscape:'⟳ 横屏'};
-  $('orient').textContent=labels[settings.orientation||'auto'];
+  const labels={auto:'自动',portrait:'竖屏',landscape:'横屏'};
+  $('orient-t').textContent=labels[settings.orientation||'auto'];
   LS.set('np-settings',settings);
 }
 async function applyOrientation(){
@@ -318,48 +321,31 @@ function renderTabs(){
    "quoted phrase" matches literally. In regex mode the whole query
    is one regular expression. */
 function parseQuery(){
-  const q=query.trim();
+  const q=query;
+  if(!q)return{term:'',regex:null,error:false};
   if(regexMode){
-    if(!q)return{regex:null,error:false};
-    try{return{regex:new RegExp(q,'i'),error:false};}
-    catch(e){return{regex:null,error:true};}
+    try{return{term:q,regex:new RegExp(q,caseSensitive?'':'i'),error:false};}
+    catch(e){return{term:q,regex:null,error:true};}
   }
-  const include=[],exclude=[];
-  const re=/-?"([^"]+)"|-?(\S+)/g; let m;
-  while((m=re.exec(q))){
-    const term=(m[1]||m[2]||'').toLowerCase();
-    if(!term)continue;
-    if(m[0].startsWith('-'))exclude.push(term); else include.push(term);
-  }
-  return{include,exclude,error:false};
+  return{term:caseSensitive?q:q.toLowerCase(),regex:null,error:false};
 }
-let parsedQuery={include:[],exclude:[]};
+let parsedQuery={term:'',regex:null,error:false};
+function lineMatches(line){
+  if(parsedQuery.error||!parsedQuery.term)return false;
+  if(parsedQuery.regex)return parsedQuery.regex.test(line);
+  return (caseSensitive?line:line.toLowerCase()).includes(parsedQuery.term);
+}
 function filteredRows(t){
+  /* Generic find: the full text stays visible; matches are only
+     highlighted and navigated, never filtered away. */
   parsedQuery=parseQuery();
+  matchLines=[];
   const rows=[];
   const from=tailLimit>0?Math.max(0,t.lines.length-tailLimit):0;
-  const lvRe=level==='ALL'?null:new RegExp('\\b'+(level==='WARN'?'WARN(?:ING)?':level)+'\\b');
-  const matched=new Set();
   for(let i=from;i<t.lines.length;i++){
-    const line=t.lines[i];
-    if(lvRe&&!lvRe.test(line))continue;
-    if(parsedQuery.error)continue;
-    if(parsedQuery.regex){
-      if(!parsedQuery.regex.test(line))continue;
-    }else{
-      const lower=line.toLowerCase();
-      if(parsedQuery.include.some(term=>!lower.includes(term)))continue;
-      if(parsedQuery.exclude.some(term=>lower.includes(term)))continue;
-    }
-    matched.add(i);
+    rows.push({i,ctx:false});
+    if(lineMatches(t.lines[i]))matchLines.push(i);
   }
-  /* Context expansion: rows around an expanded match join the list
-     flagged as context so they render dimmed. */
-  const all=new Set(matched);
-  for(const center of contextLines){
-    for(let i=Math.max(0,center-5);i<=Math.min(t.lines.length-1,center+5);i++)all.add(i);
-  }
-  for(const i of [...all].sort((a,b)=>a-b))rows.push({i,ctx:!matched.has(i)});
   return rows;
 }
 const LV_RE=/\b(FATAL|ERROR|WARN|WARNING|INFO|DEBUG|TRACE)\b/;
@@ -383,9 +369,9 @@ function decorate(s){
     .replace(/\b(\d+(?:\.\d+)?(?:ms|s|MB|KB|%|rows)?)\b/g,'<span class="num">$1</span>');
 }
 function highlight(s){
-  const terms=regexMode?null:(parsedQuery.include||[]);
-  if(regexMode&&parsedQuery.regex){
-    const re=new RegExp(parsedQuery.regex.source,'gi');
+  if(parsedQuery.error||!parsedQuery.term)return decorate(s);
+  if(parsedQuery.regex){
+    const re=new RegExp(parsedQuery.regex.source,'g'+(caseSensitive?'':'i'));
     let out='',pos=0,m;
     while((m=re.exec(s))){
       if(!m[0]){re.lastIndex++;continue;}
@@ -394,18 +380,13 @@ function highlight(s){
     }
     return out+decorate(s.slice(pos));
   }
-  if(!terms||!terms.length)return decorate(s);
-  const lower=s.toLowerCase();
+  const hay=caseSensitive?s:s.toLowerCase(), term=parsedQuery.term;
   let out='',pos=0;
   while(pos<s.length){
-    let best=-1,bestTerm='';
-    for(const term of terms){
-      const idx=lower.indexOf(term,pos);
-      if(idx>=0&&(best<0||idx<best)){best=idx;bestTerm=term;}
-    }
-    if(best<0)break;
-    out+=decorate(s.slice(pos,best))+'<mark>'+esc(s.slice(best,best+bestTerm.length))+'</mark>';
-    pos=best+bestTerm.length;
+    const idx=hay.indexOf(term,pos);
+    if(idx<0)break;
+    out+=decorate(s.slice(pos,idx))+'<mark>'+esc(s.slice(idx,idx+term.length))+'</mark>';
+    pos=idx+term.length;
   }
   return out+decorate(s.slice(pos));
 }
@@ -418,7 +399,7 @@ function renderView(){
   if(!t){sp.innerHTML='';renderStatus();renderRecent();return;}
   if(t.editing){renderStatus();return;}
   curRows=filteredRows(t);
-  $('qcount').textContent=parsedQuery.error?'正则有误':(query||level!=='ALL')?curRows.filter(r=>!r.ctx).length+' 行':'';
+  $('qcount').textContent=parsedQuery.error?'正则有误':query?((findIdx>=0?(findIdx+1)+'/':'')+matchLines.length):'';
   view.classList.toggle('wrap',wrap);
   if(wrap){
     sp.style.height='auto';
@@ -439,7 +420,8 @@ function rowHtml(t,i,top,ctx){
   const raw=t.lines[i];
   const isErr=/\b(ERROR|FATAL)\b/.test(raw);
   const style=wrap?'':'top:'+top+'px;height:'+lineH()+'px';
-  return '<div class="row'+(isErr?' e':'')+(ctx?' ctx':'')+'" data-line="'+i+'" style="'+style+'"><div class="ln">'+(i+1)+'</div>'+
+  const isCur=findIdx>=0&&matchLines[findIdx]===i;
+  return '<div class="row'+(isErr?' e':'')+(ctx?' ctx':'')+(isCur?' curmatch':'')+'" data-line="'+i+'" style="'+style+'"><div class="ln">'+(i+1)+'</div>'+
     '<div class="lc">'+renderLine(raw)+'</div></div>';
 }
 function renderWindow(){
@@ -479,16 +461,16 @@ function renderBottom(){
   $('b-edit-t').textContent=t&&t.editing?'查看':'编辑';
   $('b-follow').innerHTML=(t&&t.editing)?'<b>✓</b>保存':'<b>▼</b>跟随';
 }
-function renderChips(){
-  $('chips').innerHTML=['ALL','ERROR','WARN','INFO','DEBUG'].map(c=>
-    '<button class="chip'+(level===c?' on':'')+'" data-lv="'+c+'">'+(c==='ALL'?'全部':c)+'</button>').join(' ')+
-    ' <button class="chip'+(regexMode?' on':'')+'" id="chip-regex">正则</button>';
-  $('chips').querySelectorAll('[data-lv]').forEach(b=>b.onclick=()=>{
-    level=b.dataset.lv;contextLines.clear();findIdx=-1;renderChips();renderView();});
-  $('chip-regex').onclick=()=>{
-    regexMode=!regexMode;contextLines.clear();findIdx=-1;renderChips();renderView();
-    toast(regexMode?'正则模式：如 timeout|refused|502':'普通模式：关键字 -排除词');};
+function renderFindToggles(){
+  $('chip-regex').classList.toggle('on',regexMode);
+  $('chip-case').classList.toggle('on',caseSensitive);
 }
+$('chip-regex').onclick=()=>{
+  regexMode=!regexMode;findIdx=-1;renderFindToggles();renderView();
+  toast(regexMode?'正则查找':'普通查找');};
+$('chip-case').onclick=()=>{
+  caseSensitive=!caseSensitive;findIdx=-1;renderFindToggles();renderView();
+  toast(caseSensitive?'区分大小写':'不区分大小写');};
 function renderRecent(){
   const r=LS.get('np-recent',[]);
   $('recent').innerHTML=r.length?'<h2>最近打开</h2>'+r.slice(0,6).map((x,i)=>
@@ -749,23 +731,6 @@ function sourceHtml(t){
   const label={http:'HTTP'}[t.source];
   return (label?'<span>'+label+'</span>':'')+(t.truncatedHead?'<span class="errct">仅尾部 5MB</span>':'');
 }
-function jumpError(dir){
-  const t=cur(); if(!t){toast('先打开一个文件');return;}
-  if(t.editing){toast('查看模式下使用');return;}
-  const v=$('view'), lh=lineH();
-  const curRow=wrap?0:Math.floor(v.scrollTop/lh);
-  const errRows=[];
-  curRows.forEach((r,row)=>{if(/\b(ERROR|FATAL)\b/.test(t.lines[r.i]))errRows.push(row);});
-  if(!errRows.length){toast('没有 ERROR 行');return;}
-  let target=null;
-  if(dir>0)target=errRows.find(r=>r>curRow+1);
-  else{for(let i=errRows.length-1;i>=0;i--)if(errRows[i]<curRow-1){target=errRows[i];break;}}
-  if(target===undefined||target===null){
-    target=dir>0?errRows[0]:errRows[errRows.length-1];
-    toast(dir>0?'已回到第一个 ERROR':'已回到最后一个 ERROR');
-  }
-  scrollToRow(target);
-}
 function scrollToRow(row){
   const v=$('view');
   if(wrap){
@@ -791,7 +756,7 @@ function gotoLine(){
     ed.scrollTop=(n-1)*lineH(); updateLnCol();
     return;
   }
-  query='';$('q').value='';level='ALL';tailLimit=0;renderChips();renderView();
+  query='';$('q').value='';tailLimit=0;findIdx=-1;renderView();
   scrollToRow(n-1);
 }
 function toggleTailLimit(){
@@ -953,20 +918,20 @@ window.addEventListener('resize',()=>{
 /* ---------- find next/prev ---------- */
 function jumpMatch(dir){
   const t=cur(); if(!t){toast('先打开一个文件');return;}
-  const matches=[];
-  curRows.forEach((r,row)=>{if(!r.ctx)matches.push(row);});
-  if(!matches.length){toast('没有匹配的行');return;}
-  if(findIdx<0||findIdx>=matches.length){
-    /* Start from the first match at/after the current scroll position. */
-    const curRow=wrap?0:Math.floor($('view').scrollTop/lineH());
-    findIdx=matches.findIndex(r=>r>=curRow);
+  if(!query){toast('先输入查找内容');return;}
+  if(!matchLines.length){toast('没有找到');return;}
+  if(findIdx<0||findIdx>=matchLines.length){
+    const curLine=curRows.length?curRows[Math.min(curRows.length-1,Math.max(0,anchorRow))].i:0;
+    findIdx=matchLines.findIndex(i=>i>=curLine);
     if(findIdx<0)findIdx=0;
-    if(dir<0)findIdx=(findIdx-1+matches.length)%matches.length;
+    if(dir<0)findIdx=(findIdx-1+matchLines.length)%matchLines.length;
   }else{
-    findIdx=(findIdx+dir+matches.length)%matches.length;
+    findIdx=(findIdx+dir+matchLines.length)%matchLines.length;
   }
-  scrollToRow(matches[findIdx]);
-  $('qcount').textContent=(findIdx+1)+'/'+matches.length;
+  const row=curRows.findIndex(r=>r.i===matchLines[findIdx]);
+  if(row>=0)scrollToRow(row);
+  renderView();
+  $('qcount').textContent=(findIdx+1)+'/'+matchLines.length;
 }
 $('find-next').onclick=()=>jumpMatch(1);
 $('find-prev').onclick=()=>jumpMatch(-1);
@@ -1010,8 +975,6 @@ $('e-dir').onclick=openDir;
 $('e-new').onclick=newFile;
 $('e-url').onclick=urlSheet;
 $('e-demo').onclick=demoLog;
-$('err-next').onclick=()=>jumpError(1);
-$('err-prev').onclick=()=>jumpError(-1);
 $('b-more').onclick=moreMenu;
 $('theme').onclick=toggleTheme;
 $('orient').onclick=()=>{
@@ -1025,7 +988,7 @@ $('fsd').onclick=()=>{settings.fs=Math.max(10,settings.fs-0.5);applySettings();r
 $('b-search').onclick=()=>{
   const s=$('search'); s.classList.toggle('open'); renderBottom();
   if(s.classList.contains('open'))setTimeout(()=>$('q').focus(),60);
-  else{query='';$('q').value='';level='ALL';regexMode=false;contextLines.clear();renderChips();renderView();}
+  else{query='';$('q').value='';regexMode=false;caseSensitive=false;findIdx=-1;renderFindToggles();renderView();}
 };
 let qTimer=null;
 $('q').addEventListener('input',e=>{query=e.target.value;
@@ -1082,7 +1045,7 @@ function demoOpen(){
 }
 
 /* ---------- init ---------- */
-applySettings(); renderChips(); renderAll();
+applySettings(); renderFindToggles(); renderAll();
 function initNative(){
   applyOrientation();
   if(!capNow()||!capNow().addListener)return;
