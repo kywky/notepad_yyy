@@ -198,6 +198,8 @@ mark{background:var(--sel);color:inherit;border-radius:2px;padding:0 1px}
 <div id="search">
   <div id="qwrap"><span>⌕</span><input id="q" placeholder="过滤：关键字 -排除词，点行号看上下文" autocomplete="off"></div>
   <span id="qcount"></span>
+  <button class="chip" id="find-prev" title="上一个匹配">↑</button>
+  <button class="chip" id="find-next" title="下一个匹配">↓</button>
   <span id="chips"></span><button class="chip" id="err-prev">↑ 错误</button><button class="chip" id="err-next">↓ 错误</button>
 </div>
 <div id="main">
@@ -240,7 +242,7 @@ const LS={get(k,d){try{const v=localStorage.getItem(k);return v?JSON.parse(v):d}
 let tabs=[];           // {id,name,content,lines,encoding,uri,revision,dirty,editing}
 let activeId=null;
 let query='', level='ALL', wrap=false, follow=false, followTimer=null, tailLimit=0, wakeLock=null;
-let regexMode=false, contextLines=new Set(), alertCount=0, lastAlertAt=0;
+let regexMode=false, contextLines=new Set(), alertCount=0, lastAlertAt=0, findIdx=-1;
 let settings=LS.get('np-settings',{fs:12.5,light:false,alertOn:true,alertKeyword:'',orientation:'auto'});
 let seq=0;
 
@@ -482,9 +484,9 @@ function renderChips(){
     '<button class="chip'+(level===c?' on':'')+'" data-lv="'+c+'">'+(c==='ALL'?'全部':c)+'</button>').join(' ')+
     ' <button class="chip'+(regexMode?' on':'')+'" id="chip-regex">正则</button>';
   $('chips').querySelectorAll('[data-lv]').forEach(b=>b.onclick=()=>{
-    level=b.dataset.lv;contextLines.clear();renderChips();renderView();});
+    level=b.dataset.lv;contextLines.clear();findIdx=-1;renderChips();renderView();});
   $('chip-regex').onclick=()=>{
-    regexMode=!regexMode;contextLines.clear();renderChips();renderView();
+    regexMode=!regexMode;contextLines.clear();findIdx=-1;renderChips();renderView();
     toast(regexMode?'正则模式：如 timeout|refused|502':'普通模式：关键字 -排除词');};
 }
 function renderRecent(){
@@ -948,6 +950,59 @@ window.addEventListener('resize',()=>{
   },120);
 });
 
+/* ---------- find next/prev ---------- */
+function jumpMatch(dir){
+  const t=cur(); if(!t){toast('先打开一个文件');return;}
+  const matches=[];
+  curRows.forEach((r,row)=>{if(!r.ctx)matches.push(row);});
+  if(!matches.length){toast('没有匹配的行');return;}
+  if(findIdx<0||findIdx>=matches.length){
+    /* Start from the first match at/after the current scroll position. */
+    const curRow=wrap?0:Math.floor($('view').scrollTop/lineH());
+    findIdx=matches.findIndex(r=>r>=curRow);
+    if(findIdx<0)findIdx=0;
+    if(dir<0)findIdx=(findIdx-1+matches.length)%matches.length;
+  }else{
+    findIdx=(findIdx+dir+matches.length)%matches.length;
+  }
+  scrollToRow(matches[findIdx]);
+  $('qcount').textContent=(findIdx+1)+'/'+matches.length;
+}
+$('find-next').onclick=()=>jumpMatch(1);
+$('find-prev').onclick=()=>jumpMatch(-1);
+document.addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&document.activeElement===$('q'))jumpMatch(e.shiftKey?-1:1);
+});
+
+/* ---------- pinch to zoom (font size) ---------- */
+(function pinchZoom(){
+  let startDist=0,startFs=12.5,pinching=false,raf=false;
+  const dist=t=>Math.hypot(t[0].clientX-t[1].clientX,t[0].clientY-t[1].clientY);
+  const onStart=e=>{
+    if(e.touches.length===2){
+      pinching=true;startDist=dist(e.touches);startFs=settings.fs;
+    }
+  };
+  const onMove=e=>{
+    if(!pinching||e.touches.length!==2)return;
+    e.preventDefault();
+    const ratio=dist(e.touches)/startDist;
+    const fs=Math.min(20,Math.max(9,Math.round(startFs*ratio*2)/2));
+    if(fs!==settings.fs){
+      settings.fs=fs;applySettings();
+      if(!raf){raf=true;requestAnimationFrame(()=>{raf=false;renderView();renderGutter();});}
+      toast('字号 '+fs);
+    }
+  };
+  const onEnd=e=>{if(e.touches.length<2)pinching=false;};
+  for(const el of [$('view'),$('editor')]){
+    el.addEventListener('touchstart',onStart,{passive:true});
+    el.addEventListener('touchmove',onMove,{passive:false});
+    el.addEventListener('touchend',onEnd,{passive:true});
+    el.addEventListener('touchcancel',onEnd,{passive:true});
+  }
+})();
+
 /* ---------- wiring ---------- */
 $('b-open').onclick=openFile;
 $('e-open').onclick=openFile;
@@ -974,7 +1029,7 @@ $('b-search').onclick=()=>{
 };
 let qTimer=null;
 $('q').addEventListener('input',e=>{query=e.target.value;
-  clearTimeout(qTimer); qTimer=setTimeout(()=>{contextLines.clear();renderView();},120);});
+  clearTimeout(qTimer); qTimer=setTimeout(()=>{contextLines.clear();findIdx=-1;renderView();},120);});
 $('b-wrap').onclick=()=>{wrap=!wrap;const t=cur();if(t)t.scroll=0;$('view').scrollTop=0;
   $('editor').classList.toggle('wrap',wrap);renderView();renderBottom();};
 $('b-follow').onclick=()=>{
