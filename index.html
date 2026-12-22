@@ -36,6 +36,9 @@ button{font-family:inherit;cursor:pointer}
 #top .sp{flex:1}
 .tbtn{border:0;background:transparent;color:var(--mut);font-size:13px;padding:5px 7px;border-radius:7px}
 .tbtn:active{background:var(--bar2)}
+#orient{border:1px solid var(--bd);border-radius:99px;padding:4px 10px;color:var(--tx);
+  background:var(--bar);font-size:12px;flex:none}
+#orient:active{background:var(--bar2)}
 
 /* tabs */
 #tabs{display:flex;gap:2px;padding:2px 8px 0;overflow-x:auto;scrollbar-width:none;background:var(--bg)}
@@ -189,7 +192,7 @@ mark{background:var(--sel);color:inherit;border-radius:2px;padding:0 1px}
 <div id="top">
   <div id="logo">&gt;_</div><div id="appname">Notepad+</div><div class="sp"></div>
   <button class="tbtn" id="fsd">A-</button><button class="tbtn" id="fsu">A+</button>
-  <button class="tbtn" id="orient" title="屏幕方向">自动</button><button class="tbtn" id="theme" title="主题">◐</button>
+  <button class="tbtn" id="orient" title="屏幕方向">⟳ 自动</button><button class="tbtn" id="theme" title="主题">◐</button>
 </div>
 <div id="tabs"></div>
 <div id="search">
@@ -290,7 +293,7 @@ function pushRecent(t){
 function applySettings(){
   document.documentElement.style.setProperty('--fs',settings.fs+'px');
   document.body.classList.toggle('light',!!settings.light);
-  const labels={auto:'自动',portrait:'竖屏',landscape:'横屏'};
+  const labels={auto:'⟳ 自动',portrait:'⟳ 竖屏',landscape:'⟳ 横屏'};
   $('orient').textContent=labels[settings.orientation||'auto'];
   LS.set('np-settings',settings);
 }
@@ -688,6 +691,7 @@ function moreMenu(){
        '<button class="sitem" data-a="saveas">另存为…</button>'+
        '<button class="sitem" data-a="reload">重新读取文件</button>'+
        '<button class="sitem" data-a="close">关闭当前标签</button>':'')+
+    '<button class="sitem" data-a="orient">屏幕方向<small>'+({auto:'跟随系统',portrait:'锁定竖屏',landscape:'锁定横屏'}[settings.orientation||'auto'])+'</small></button>'+
     '<button class="sitem" data-a="theme">切换明暗主题</button>'+
     '<button class="sitem" data-a="full">全屏专注模式</button>'+
     '<button class="sitem" data-a="alert">跟随告警<small>'+(settings.alertOn?(settings.alertKeyword||'ERROR'):'关')+'</small></button>'+
@@ -700,6 +704,7 @@ function moreMenu(){
     else if(a==='saveas'&&t)save(t,true);
     else if(a==='close'&&t)closeTab(t.id);
     else if(a==='theme')toggleTheme();
+    else if(a==='orient')$('orient').click();
     else if(a==='full'&&isNative()){try{await NF('setFullscreen',{enabled:true});}catch(e){}}
     else if(a==='reload'&&t){
       try{const r=await reloadTabData(t);
