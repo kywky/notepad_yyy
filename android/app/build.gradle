@@ -22,7 +22,21 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        // Fixed public TEST key (see .github/workflows). Explicit so
+        // signing never depends on the build machine's ~/.android,
+        // which differs per CI runner and broke in-place upgrades.
+        ciTest {
+            storeFile file('../ci-test.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+    }
     buildTypes {
+        debug {
+            signingConfig signingConfigs.ciTest
+        }
         release {
             minifyEnabled true
             shrinkResources true
