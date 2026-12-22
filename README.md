@@ -56,3 +56,5 @@ https://github.com/kywky/notepad_yyy/releases/latest/download/app-debug.apk
 
 项目状态、架构和后续计划见 [项目交接文档](docs/PROJECT_HANDOFF.md)，
 操作方法见 [简明使用说明](docs/USER_GUIDE.md)。
+
+<!-- ci signing: stable cached test key, builds upgrade in place -->
