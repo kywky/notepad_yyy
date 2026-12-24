@@ -526,6 +526,18 @@ public class NotepadFilesPlugin extends Plugin {
     }
 
     @Override
+    public void load() {
+        // Cold start via another app's "open with": the launch
+        // intent never reaches handleOnNewIntent, so consume it
+        // here. notifyListeners retains the event until the JS
+        // listener registers.
+        Activity activity = getActivity();
+        if (activity != null) {
+            handleOnNewIntent(activity.getIntent());
+        }
+    }
+
+    @Override
     protected void handleOnNewIntent(Intent intent) {
         new Thread(() -> {
             JSObject file = readIntentFile(intent);

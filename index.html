@@ -245,7 +245,7 @@ const LS={get(k,d){try{const v=localStorage.getItem(k);return v?JSON.parse(v):d}
 let tabs=[];           // {id,name,content,lines,encoding,uri,revision,dirty,editing}
 let activeId=null;
 let query='', wrap=false, caseSensitive=false, matchLines=[], follow=false, followTimer=null, tailLimit=0, wakeLock=null;
-let regexMode=false, contextLines=new Set(), alertCount=0, lastAlertAt=0, findIdx=-1;
+let regexMode=false, alertCount=0, lastAlertAt=0, findIdx=-1;
 let settings=LS.get('np-settings',{fs:12.5,light:false,alertOn:true,alertKeyword:'',orientation:'auto'});
 let seq=0;
 
@@ -257,12 +257,17 @@ function lineH(){return settings.fs*1.55;}
 function fmtSize(n){if(n<1024)return n+' B';if(n<1048576)return (n/1024).toFixed(1)+' KB';return (n/1048576).toFixed(1)+' MB';}
 
 /* ---------- tab model ---------- */
+function detectEol(content){
+  const crlf=(content.match(/\r\n/g)||[]).length;
+  const lone=(content.match(/(?<!\r)\n/g)||[]).length;
+  return crlf>lone?'\r\n':'\n';
+}
 function addTab(f,activate=true){
   if(f.uri){const ex=tabs.find(t=>t.uri===f.uri);if(ex){if(activate)activateTab(ex.id);return ex;}}
   const t={id:++seq,name:f.name||'未命名.txt',content:f.content||'',encoding:(f.encoding||'utf-8').toLowerCase(),
     uri:f.uri||null,revision:f.revision||null,size:f.size||0,dirty:!!f.dirty,editing:!!f.editing,scroll:0,
     source:f.source||'local',profileId:f.profileId||null,remotePath:f.remotePath||null,command:f.command||null,
-    truncatedHead:!!f.truncatedHead,authEncrypted:f.authEncrypted||''};
+    truncatedHead:!!f.truncatedHead,authEncrypted:f.authEncrypted||'',eol:detectEol(f.content||''),staleRevision:false};
   t.lines=t.content.split('\n');
   tabs.push(t);
   if(activate)activateTab(t.id); else renderTabs();
@@ -483,7 +488,7 @@ function renderAll(){renderTabs();renderView();renderBottom();}
 function focusEditor(){
   const t=cur(); if(!t)return;
   const ed=$('editor');
-  if(ed.value!==t.content)ed.value=t.content;
+  if(editorText(t)!==t.content)ed.value=t.content;
   ed.classList.toggle('wrap',wrap);
   renderGutter();
 }
@@ -496,15 +501,23 @@ function renderGutter(){
   }
   $('gutter').scrollTop=$('editor').scrollTop;
 }
-function syncEditor(t){
-  if(!t||!t.editing)return;
+function editorText(t){
+  /* textarea normalizes CRLF to LF; restore the file's own EOL so
+     merely entering edit mode does not rewrite every line ending. */
   const v=$('editor').value;
+  return t&&t.eol==='\r\n'?v.replace(/\n/g,'\r\n'):v;
+}
+function syncEditor(t){
+  /* The single editor element only ever holds the active tab.
+     Syncing any other tab would pour the active file's text into it. */
+  if(!t||!t.editing||t!==cur())return;
+  const v=editorText(t);
   if(v!==t.content){t.content=v;t.lines=v.split('\n');t.dirty=true;}
 }
 let edTimer=null;
 $('editor').addEventListener('input',()=>{
   const t=cur(); if(!t)return;
-  t.dirty=$('editor').value!==t.content||t.dirty;
+  t.dirty=editorText(t)!==t.content||t.dirty;
   renderGutter(); updateLnCol();
   clearTimeout(edTimer);
   edTimer=setTimeout(()=>{renderTabs();renderStatus();saveDrafts();},300);
@@ -561,30 +574,56 @@ function newFile(){
   addTab({name:'未命名'+(n>1?'-'+n:'')+'.txt',content:'',editing:true,dirty:false});
   setTimeout(()=>$('editor').focus(),60);
 }
-async function save(t,saveAs){
+async function refreshRevision(t){
+  /* Follow-tail appends content without updating revision, so the
+     next save would always look like an external conflict. Re-read
+     and adopt the new revision only if disk matches what we show. */
+  if(!t||!t.staleRevision||!t.uri||t.source==='http')return;
+  try{
+    const r=await reloadTabData(t);
+    if(r&&r.content===t.content){t.revision=r.revision;t.size=r.size||t.size;t.staleRevision=false;}
+  }catch(e){}
+}
+async function save(t,saveAs,encodingOverride){
+  if(!t||t._saving)return;
   syncEditor(t);
   if(!isNative()){t.dirty=false;renderAll();toast('已保存（演示）');return;}
+  t._saving=true;
+  const snapshot=t.content;
+  const encoding=encodingOverride||t.encoding;
   try{
+    if(!saveAs)await refreshRevision(t);
     if(t.truncatedHead&&!saveAs){
-      toast('这是大文件的尾部视图，不能覆盖原文件，已转到另存为'); return save(t,true);
+      toast('这是大文件的尾部视图，不能覆盖原文件，已转到另存为'); t._saving=false; return save(t,true,encodingOverride);
     }else if(t.source==='http'&&!saveAs){
-      toast('远程内容只读，已转到另存为'); return save(t,true);
+      toast('远程内容只读，已转到另存为'); t._saving=false; return save(t,true,encodingOverride);
     }else if(t.uri&&!saveAs){
-      if(!t.revision){toast('缺少版本记录，请另存为');return save(t,true);}
-      const r=await NF('writeTextFile',{uri:t.uri,content:t.content,encoding:t.encoding,expectedRevision:t.revision});
+      if(!t.revision){toast('缺少版本记录，请另存为');t._saving=false;return save(t,true,encodingOverride);}
+      const r=await NF('writeTextFile',{uri:t.uri,content:snapshot,encoding,expectedRevision:t.revision});
       if(r&&r.revision)t.revision=r.revision; if(r&&r.size!==undefined)t.size=r.size;
     }else{
-      const r=await NF('saveTextFile',{fileName:t.name,content:t.content,encoding:t.encoding,mimeType:'text/plain'});
-      if(!r||r.cancelled)return;
+      const r=await NF('saveTextFile',{fileName:t.name,content:snapshot,encoding,mimeType:'text/plain'});
+      if(!r||r.cancelled){t._saving=false;return;}
       t.uri=r.uri||t.uri; t.revision=r.revision||t.revision; if(r.size!==undefined)t.size=r.size;
       if(r.name)t.name=r.name;
-      t.source='local';t.profileId=null;t.remotePath=null;t.truncatedHead=false;
+      t.source='local';t.profileId=null;t.remotePath=null;t.truncatedHead=false;t.encoding=encoding;t.staleRevision=false;
     }
-    t.dirty=false; pushRecent(t); saveDrafts(); renderAll(); toast('文件已保存');
+    /* Edits made while the write was in flight are not saved yet. */
+    t.dirty=t.content!==snapshot||(t.editing&&editorText(t)!==snapshot);
+    if(!t.dirty)t.staleRevision=false;
+    pushRecent(t); saveDrafts(); renderAll(); toast('文件已保存');
+    t._saving=false;
   }catch(e){
     if(e.code==='FILE_CONFLICT')toast('原文件已在其他位置修改，请重新打开比较');
-    else if(e.code==='ENCODING_UNREPRESENTABLE')toast('当前编码无法表示全部字符，请另存为 UTF-8');
+    else if(e.code==='ENCODING_UNREPRESENTABLE'&&encoding!=='utf-8'){
+      t._saving=false;
+      if(confirm('当前编码（'+encoding.toUpperCase()+'）装不下全部字符。另存为 UTF-8 吗？原文件不会被改动。'))
+        return save(t,true,'utf-8');
+      toast('未保存：当前编码装不下全部字符');
+      return;
+    }
     else toast(e.message||'保存失败，原文件未被覆盖');
+    t._saving=false;
   }
 }
 
@@ -600,6 +639,7 @@ function startFollow(){
        the 2s interval, and overlapping polls with the same offset
        would append the same lines twice. */
     if(followBusy||document.hidden||!t||!t.uri||t.editing||!isNative())return;
+    if(t.dirty){follow=false;stopFollow();setWakeLock(false);renderBottom();toast('有未保存修改，已暂停跟随');return;}
     followBusy=true;
     try{
       let r;
@@ -609,9 +649,9 @@ function startFollow(){
       followErrs=0;
       if(r.reset){ /* file truncated or rotated: reload from scratch */
         const full=await reloadTabData(t);
-        if(full&&full.content!==undefined&&cur()===t&&follow){
-          t.content=full.content;t.lines=full.content.split('\n');
-          t.revision=full.revision;t.size=full.size||0;t.truncatedHead=!!full.truncatedHead;
+        if(full&&full.content!==undefined&&cur()===t&&follow&&!t.dirty){
+          t.content=full.content;t.lines=full.content.split('\n');t.eol=detectEol(full.content);
+          t.revision=full.revision;t.size=full.size||0;t.truncatedHead=!!full.truncatedHead;t.staleRevision=false;
           renderView(); v.scrollTop=v.scrollHeight;
         }
         return;
@@ -630,7 +670,7 @@ function startFollow(){
         checkAlert(r.content);
         renderView(); v.scrollTop=v.scrollHeight;
       }
-      if(r.offset!==undefined)t.size=r.offset;
+      if(r.offset!==undefined&&r.offset!==t.size){t.size=r.offset;t.staleRevision=true;}
     }catch(e){
       /* A rotating file fails once or twice; a broken connection
          fails every time, so say so instead of polling silently. */
@@ -666,7 +706,7 @@ function moreMenu(){
     '<button class="sitem" data-a="dir">打开目录</button>'+
     '<button class="sitem" data-a="url">打开 URL（HTTP 文件）</button>'+
     '<button class="sitem" data-a="demo">打开演示日志（练手用）</button>'+
-    (t?'<button class="sitem" data-a="errnext">跳到下一个 ERROR</button>'+
+    (t?
        '<button class="sitem" data-a="goto">跳到行号…</button>'+
        '<button class="sitem" data-a="tail">只看最近 1000 行<small>'+(tailLimit?'开':'关')+'</small></button>'+
        '<button class="sitem" data-a="copyall">复制全文</button>'+
@@ -691,14 +731,14 @@ function moreMenu(){
     else if(a==='orient')$('orient').click();
     else if(a==='full'&&isNative()){try{await NF('setFullscreen',{enabled:true});}catch(e){}}
     else if(a==='reload'&&t){
+      if(t.dirty&&!confirm('「'+t.name+'」有未保存的修改，重新读取会丢弃它们。继续吗？'))return;
       try{const r=await reloadTabData(t);
-        if(r&&r.content!==undefined){t.content=r.content;t.lines=r.content.split('\n');
-          t.revision=r.revision;t.size=r.size||0;t.truncatedHead=!!r.truncatedHead;t.dirty=false;renderAll();toast('已重新读取');}}
+        if(r&&r.content!==undefined){t.content=r.content;t.lines=r.content.split('\n');t.eol=detectEol(r.content);
+          t.revision=r.revision;t.size=r.size||0;t.truncatedHead=!!r.truncatedHead;t.dirty=false;t.staleRevision=false;renderAll();toast('已重新读取');}}
       catch(e){toast(e.message||'重新读取失败');}
     }
     else if(a==='url')urlSheet();
     else if(a==='demo')demoLog();
-    else if(a==='errnext')jumpError(1);
     else if(a==='goto')gotoLine();
     else if(a==='tail')toggleTailLimit();
     else if(a==='copyall')copyAll();
@@ -733,6 +773,10 @@ function sourceHtml(t){
 }
 function scrollToRow(row){
   const v=$('view');
+  if(wrap&&row>=3000){ /* wrap rendering caps at 3000 rows */
+    wrap=false;$('editor').classList.remove('wrap');renderView();renderBottom();
+    toast('目标行在 3000 行之后，已关掉换行跳转');
+  }
   if(wrap){
     const el=v.querySelectorAll('.row')[row];
     if(el){el.scrollIntoView({block:'center'});flashRow(el);}
@@ -748,10 +792,11 @@ function gotoLine(){
   const t=cur(); if(!t)return;
   const input=prompt('跳到第几行？（共 '+t.lines.length+' 行）','');
   if(!input)return;
+  if(t.editing)syncEditor(t);
   const n=Math.min(Math.max(1,parseInt(input,10)||1),t.lines.length);
   if(t.editing){
     const ed=$('editor'); let pos=0;
-    for(let i=1;i<n;i++)pos=t.content.indexOf('\n',pos)+1;
+    for(let i=1;i<n;i++)pos=ed.value.indexOf('\n',pos)+1;
     ed.focus(); ed.setSelectionRange(pos,pos);
     ed.scrollTop=(n-1)*lineH(); updateLnCol();
     return;
@@ -790,11 +835,6 @@ let lastTap={time:0,line:-1};
 $('view').addEventListener('click',e=>{
   const rowEl=e.target.closest('.row'); if(!rowEl||rowEl.dataset.line===undefined)return;
   const line=+rowEl.dataset.line, now=Date.now();
-  if(e.target.classList.contains('ln')){
-    if(contextLines.has(line))contextLines.delete(line);
-    else{contextLines.add(line);toast('已展开第 '+(line+1)+' 行上下 5 行上下文');}
-    renderView(); return;
-  }
   if(now-lastTap.time<380&&lastTap.line===line){
     const t=cur(); if(t)copyText(t.lines[line],'整行已复制');
     lastTap={time:0,line:-1};
@@ -843,10 +883,10 @@ function urlSheet(){
 /* Unsaved drafts survive an app kill (small ones only). */
 function saveDrafts(){
   const drafts={};
+  const active=cur(); if(active&&active.editing)syncEditor(active);
   for(const t of tabs){
-    if(t.editing)syncEditor(t);
     if(t.dirty&&t.content.length<200000)
-      drafts[t.uri||('name:'+t.name)]={name:t.name,content:t.content,encoding:t.encoding};
+      drafts[t.uri||('name:'+t.name)]={name:t.name,content:t.content,encoding:t.encoding,revision:t.revision||null};
   }
   LS.set('np-drafts',drafts);
 }
@@ -857,8 +897,15 @@ function restoreDrafts(){
     const t=tabs.find(x=>(x.uri||('name:'+x.name))===key);
     if(t){
       if(t.content!==d.content){
-        t.content=d.content;t.lines=d.content.split('\n');t.dirty=true;
-        toast('已恢复「'+t.name+'」的未保存草稿');
+        if(d.revision&&t.revision&&d.revision===t.revision){
+          t.content=d.content;t.lines=d.content.split('\n');t.eol=detectEol(d.content);t.dirty=true;
+          toast('已恢复「'+t.name+'」的未保存草稿');
+        }else{
+          /* File changed on disk since the draft: never let the
+             draft silently overwrite the newer file on save. */
+          addTab({name:d.name+'（草稿）',content:d.content,encoding:d.encoding,dirty:true,editing:true},false);
+          toast('「'+t.name+'」已在外部修改，未保存草稿已另开标签');
+        }
       }
     }else if(key.startsWith('name:')){
       addTab({name:d.name,content:d.content,encoding:d.encoding,dirty:true,editing:true},false);
@@ -899,7 +946,7 @@ function demoLog(){
   }
   lines.push(ts()+' INFO  nightly-sync finished rows=15230');
   addTab({name:'demo-app.log',content:lines.join('\n'),encoding:'utf-8'});
-  toast('演示日志：试试过滤 error -healthcheck、点行号看上下文、横屏看长行');
+  toast('演示日志：试试查找上一个/下一个、横屏看长行');
 }
 
 /* Keep the same line in view across rotation instead of jumping. */
@@ -919,6 +966,27 @@ window.addEventListener('resize',()=>{
 function jumpMatch(dir){
   const t=cur(); if(!t){toast('先打开一个文件');return;}
   if(!query){toast('先输入查找内容');return;}
+  if(t.editing){
+    syncEditor(t);
+    const ed=$('editor'), text=ed.value;
+    let re;
+    try{re=regexMode?new RegExp(query,'g'+(caseSensitive?'':'i'))
+      :new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'g'+(caseSensitive?'':'i'));}
+    catch(e){toast('正则有误');return;}
+    const hits=[]; let m;
+    while((m=re.exec(text))){if(m[0])hits.push([m.index,m.index+m[0].length]);else re.lastIndex++;}
+    if(!hits.length){$('qcount').textContent='0';toast('没有找到');return;}
+    const from=dir>0?ed.selectionEnd:ed.selectionStart;
+    let idx=dir>0?hits.findIndex(h=>h[0]>=from)
+      :hits.map(h=>h[0]).reduce((acc,s,i)=>s<from?i:acc,-1);
+    if(idx<0)idx=dir>0?0:hits.length-1;
+    ed.focus(); ed.setSelectionRange(hits[idx][0],hits[idx][1]);
+    const line=text.slice(0,hits[idx][0]).split('\n').length;
+    ed.scrollTop=Math.max(0,(line-1)*lineH()-ed.clientHeight/3);
+    $('qcount').textContent=(idx+1)+'/'+hits.length;
+    updateLnCol();
+    return;
+  }
   if(!matchLines.length){toast('没有找到');return;}
   if(findIdx<0||findIdx>=matchLines.length){
     const curLine=curRows.length?curRows[Math.min(curRows.length-1,Math.max(0,anchorRow))].i:0;
@@ -992,28 +1060,31 @@ $('b-search').onclick=()=>{
 };
 let qTimer=null;
 $('q').addEventListener('input',e=>{query=e.target.value;
-  clearTimeout(qTimer); qTimer=setTimeout(()=>{contextLines.clear();findIdx=-1;renderView();},120);});
+  clearTimeout(qTimer); qTimer=setTimeout(()=>{findIdx=-1;renderView();},120);});
 $('b-wrap').onclick=()=>{wrap=!wrap;const t=cur();if(t)t.scroll=0;$('view').scrollTop=0;
   $('editor').classList.toggle('wrap',wrap);renderView();renderBottom();};
 $('b-follow').onclick=()=>{
   const t=cur();
   if(!t){toast('先打开一个文件');return;}
   if(t.editing){save(t,false);return;}
+  if(!follow&&t.dirty){toast('有未保存修改，先保存再跟随');return;}
     follow=!follow;
   setWakeLock(follow);
   if(follow){startFollow();toast(t.uri?'跟随尾部中，文件更新会自动滚动':'跟随尾部中');}
   else stopFollow();
   renderBottom();
 };
+let suppressEditClick=false;
 $('b-edit').onclick=()=>{
+  if(suppressEditClick){suppressEditClick=false;return;}
   const t=cur(); if(!t){newFile();return;}
   if(t.editing){syncEditor(t);t.editing=false;renderAll();}
-  else{t.editing=true;follow=false;stopFollow();renderAll();focusEditor();
-    setTimeout(()=>$('editor').focus(),60);}
+  else{(async()=>{await refreshRevision(t);t.editing=true;follow=false;stopFollow();renderAll();focusEditor();
+    setTimeout(()=>$('editor').focus(),60);})();}
 };
 /* save shortcut in edit mode: long-press edit button saves */
 let pressTimer=null;
-$('b-edit').addEventListener('touchstart',()=>{pressTimer=setTimeout(()=>{const t=cur();if(t)save(t,false);},550);},{passive:true});
+$('b-edit').addEventListener('touchstart',()=>{pressTimer=setTimeout(()=>{suppressEditClick=true;const t=cur();if(t)save(t,false);},550);},{passive:true});
 $('b-edit').addEventListener('touchend',()=>clearTimeout(pressTimer));
 document.addEventListener('keydown',e=>{
   if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='s'){e.preventDefault();const t=cur();if(t)save(t,false);}
@@ -1024,6 +1095,8 @@ window.addEventListener('notepadNativeBack',()=>{
   if($('search').classList.contains('open')){$('b-search').click();return;}
   const t=cur();
   if(t&&t.editing){syncEditor(t);t.editing=false;renderAll();return;}
+  saveDrafts();
+  if(tabs.some(x=>x.dirty)&&!confirm('有未保存的修改，仍然退出吗？'))return;
   if(isNative())NF('exitApp').catch(()=>{});
 });
 

@@ -35,23 +35,17 @@ final class TextFileCodec {
     private TextFileCodec() {}
 
     static DecodedText decode(byte[] bytes) throws BinaryFileException {
+        // BOM branches decode strictly like the no-BOM path below:
+        // lenient decoding would turn bad bytes into U+FFFD and a
+        // later save would write the replacement char into the file.
         if (startsWith(bytes, 0xEF, 0xBB, 0xBF)) {
-            return new DecodedText(
-                new String(bytes, 3, bytes.length - 3, StandardCharsets.UTF_8),
-                "utf-8"
-            );
+            return new DecodedText(decodeStrict(bytes, 3, StandardCharsets.UTF_8), "utf-8-bom");
         }
         if (startsWith(bytes, 0xFF, 0xFE)) {
-            return new DecodedText(
-                new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16LE),
-                "utf-16le"
-            );
+            return new DecodedText(decodeStrict(bytes, 2, StandardCharsets.UTF_16LE), "utf-16le");
         }
         if (startsWith(bytes, 0xFE, 0xFF)) {
-            return new DecodedText(
-                new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16BE),
-                "utf-16be"
-            );
+            return new DecodedText(decodeStrict(bytes, 2, StandardCharsets.UTF_16BE), "utf-16be");
         }
 
         if (looksBinary(bytes)) {
@@ -81,6 +75,19 @@ final class TextFileCodec {
         }
     }
 
+    private static String decodeStrict(byte[] bytes, int offset, Charset charset)
+            throws BinaryFileException {
+        try {
+            return charset.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(bytes, offset, bytes.length - offset))
+                .toString();
+        } catch (CharacterCodingException bad) {
+            throw new BinaryFileException();
+        }
+    }
+
     /** Strict encode: throws instead of silently replacing characters. */
     static byte[] encode(String text, String encoding) throws CharacterCodingException {
         Charset charset = charsetFor(encoding);
@@ -90,7 +97,35 @@ final class TextFileCodec {
             .encode(CharBuffer.wrap(text));
         byte[] bytes = new byte[buffer.remaining()];
         buffer.get(bytes);
-        return bytes;
+        // decode() only reports these encoding names when the file
+        // carried a BOM, and the UTF-16LE/BE encoders do not write
+        // one back. Without restoring it, a saved UTF-16 file is
+        // full of NUL bytes and decode() rejects it as binary on
+        // reopen -- the app could not reopen its own save.
+        byte[] bom = bomFor(encoding);
+        if (bom.length == 0) {
+            return bytes;
+        }
+        byte[] out = new byte[bom.length + bytes.length];
+        System.arraycopy(bom, 0, out, 0, bom.length);
+        System.arraycopy(bytes, 0, out, bom.length, bytes.length);
+        return out;
+    }
+
+    private static byte[] bomFor(String encoding) {
+        if (encoding == null) {
+            return new byte[0];
+        }
+        switch (encoding.toLowerCase()) {
+            case "utf-8-bom":
+                return new byte[]{(byte) 0xEF, (byte) 0xBB, (byte) 0xBF};
+            case "utf-16le":
+                return new byte[]{(byte) 0xFF, (byte) 0xFE};
+            case "utf-16be":
+                return new byte[]{(byte) 0xFE, (byte) 0xFF};
+            default:
+                return new byte[0];
+        }
     }
 
     /** Lenient decode for appended tail bytes in a known encoding. */
@@ -130,7 +165,25 @@ final class TextFileCodec {
         if (enc.startsWith("utf-16")) {
             return bytes.length % 2;
         }
-        if (!enc.equals("utf-8")) {
+        if (enc.equals("gbk")) {
+            // Walk GBK pairs from the chunk start (the tail offset
+            // is always at a character boundary thanks to this
+            // holdback); a lone lead byte at the end is half a
+            // character the writer has not finished flushing.
+            int i = 0;
+            while (i < bytes.length) {
+                int b = bytes[i] & 0xFF;
+                if (b < 0x80) {
+                    i++;
+                } else if (i + 1 < bytes.length) {
+                    i += 2;
+                } else {
+                    return 1;
+                }
+            }
+            return 0;
+        }
+        if (!enc.startsWith("utf-8")) {
             return 0;
         }
         for (int back = 1; back <= Math.min(4, bytes.length); back++) {
